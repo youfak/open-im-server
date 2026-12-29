@@ -525,6 +525,26 @@ func (g *groupServer) checkAdminOrInGroup(ctx context.Context, groupID string) e
 	return nil
 }
 
+// checkAdminOrInGroups verifies the op user belongs to every group, or is an admin.
+func (g *groupServer) checkAdminOrInGroups(ctx context.Context, groupIDs []string) error {
+	if authverify.IsAdmin(ctx) {
+		return nil
+	}
+	members, err := g.db.FindGroupMemberUser(ctx, groupIDs, mcontext.GetOpUserID(ctx))
+	if err != nil {
+		return err
+	}
+	joined := datautil.SliceToMap(members, func(e *model.GroupMember) string {
+		return e.GroupID
+	})
+	for _, groupID := range groupIDs {
+		if _, ok := joined[groupID]; !ok {
+			return errs.ErrNoPermission.WrapMsg("op user not in group")
+		}
+	}
+	return nil
+}
+
 func (g *groupServer) GetGroupMemberList(ctx context.Context, req *pbgroup.GetGroupMemberListReq) (*pbgroup.GetGroupMemberListResp, error) {
 	if err := g.checkAdminOrInGroup(ctx, req.GroupID); err != nil {
 		return nil, err
@@ -783,6 +803,9 @@ func (g *groupServer) GetGroupApplicationList(ctx context.Context, req *pbgroup.
 func (g *groupServer) GetGroupsInfo(ctx context.Context, req *pbgroup.GetGroupsInfoReq) (*pbgroup.GetGroupsInfoResp, error) {
 	if len(req.GroupIDs) == 0 {
 		return nil, errs.ErrArgs.WrapMsg("groupID is empty")
+	}
+	if err := g.checkAdminOrInGroups(ctx, req.GroupIDs); err != nil {
+		return nil, err
 	}
 	groups, err := g.getGroupsInfo(ctx, req.GroupIDs)
 	if err != nil {

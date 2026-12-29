@@ -284,7 +284,7 @@ func (c *conversationServer) SetConversations(ctx context.Context, req *pbconver
 		}
 	}
 	if req.Conversation.ConversationType == constant.WriteGroupChatType {
-		groupInfo, err := c.groupClient.GetGroupInfo(ctx, req.Conversation.GroupID)
+		groupInfo, err := c.groupClient.GetGroupInfo(authverify.WithTempAdmin(ctx), req.Conversation.GroupID)
 		if err != nil {
 			return nil, err
 		}
@@ -589,7 +589,7 @@ func (c *conversationServer) getConversationInfo(ctx context.Context, chatLogs m
 		}
 	}
 	if len(groupIDs) != 0 {
-		groupInfos, err := c.groupClient.GetGroupsInfo(ctx, groupIDs)
+		groupInfos, err := c.groupClient.GetGroupsInfo(authverify.WithTempAdmin(ctx), groupIDs)
 		if err != nil {
 			return nil, err
 		}

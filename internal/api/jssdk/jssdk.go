@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 
+	"github.com/openimsdk/open-im-server/v3/pkg/authverify"
 	"github.com/openimsdk/open-im-server/v3/pkg/rpcli"
 	"github.com/openimsdk/protocol/constant"
 	"github.com/openimsdk/tools/log"
@@ -84,7 +85,7 @@ func (x *JSSdk) fillConversations(ctx context.Context, conversations []*jssdk.Co
 		friendMap = datautil.SliceToMap(friends, (*relation.FriendInfoOnly).GetFriendUserID)
 	}
 	if len(groupIDs) > 0 {
-		groups, err := x.groupClient.GetGroupsInfo(ctx, groupIDs)
+		groups, err := x.groupClient.GetGroupsInfo(authverify.WithTempAdmin(ctx), groupIDs)
 		if err != nil {
 			return err
 		}
