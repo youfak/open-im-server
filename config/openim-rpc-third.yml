@@ -66,3 +66,8 @@ object:
     secretAccessKey:
     sessionToken:
     publicRead: false
+  # How long a signed object URL stays valid; 0 means the signature never expires.
+  signExpire: 8760h
+  # Objects created before this unix millisecond cutoff may still be fetched without a signature.
+  # 0 means every object requires a valid signature; set it to the upgrade time to keep legacy objects reachable.
+  signRequiredAfter: 0

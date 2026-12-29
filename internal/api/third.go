@@ -150,6 +150,10 @@ func (o *ThirdApi) ObjectRedirect(c *gin.Context) {
 			c.String(http.StatusNotFound, err.Error())
 			return
 		}
+		if errs.ErrNoPermission.Is(err) {
+			c.String(http.StatusForbidden, err.Error())
+			return
+		}
 		c.String(http.StatusInternalServerError, err.Error())
 		return
 	}

@@ -36,6 +36,8 @@ type S3Database interface {
 	InitiateMultipartUpload(ctx context.Context, hash string, size int64, expire time.Duration, maxParts int, contentType string) (*cont.InitiateUploadResult, error)
 	CompleteMultipartUpload(ctx context.Context, uploadID string, parts []string) (*cont.UploadResult, error)
 	AccessURL(ctx context.Context, name string, expire time.Duration, opt *s3.AccessURLOption) (time.Time, string, error)
+	// TakeObject retrieves the stored object record by name.
+	TakeObject(ctx context.Context, name string) (*model.Object, error)
 	SetObject(ctx context.Context, info *model.Object) error
 	StatObject(ctx context.Context, name string) (*s3.ObjectInfo, error)
 	FormData(ctx context.Context, name string, size int64, contentType string, duration time.Duration) (*s3.FormData, error)
@@ -109,6 +111,10 @@ func (s *s3Database) AccessURL(ctx context.Context, name string, expire time.Dur
 		return time.Time{}, "", err
 	}
 	return expireTime, rawURL, nil
+}
+
+func (s *s3Database) TakeObject(ctx context.Context, name string) (*model.Object, error) {
+	return s.cache.GetName(ctx, s.s3.Engine(), name)
 }
 
 func (s *s3Database) StatObject(ctx context.Context, name string) (*s3.ObjectInfo, error) {

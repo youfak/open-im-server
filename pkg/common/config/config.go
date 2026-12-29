@@ -338,6 +338,10 @@ type Third struct {
 		Oss    Oss    `yaml:"oss"`
 		Kodo   Kodo   `yaml:"kodo"`
 		Aws    Aws    `yaml:"aws"`
+		// SignExpire is how long a signed object URL stays valid; zero means it never expires.
+		SignExpire time.Duration `yaml:"signExpire"`
+		// SignRequiredAfter is the unix millisecond cutoff before which unsigned object URLs are allowed.
+		SignRequiredAfter int64 `yaml:"signRequiredAfter"`
 	} `yaml:"object"`
 	RateLimiter    RateLimiter    `yaml:"rateLimiter"`
 	CircuitBreaker CircuitBreaker `yaml:"circuitBreaker"`

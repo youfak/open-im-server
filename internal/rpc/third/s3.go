@@ -175,6 +175,9 @@ func (t *thirdServer) AccessURL(ctx context.Context, req *third.AccessURLReq) (*
 			return nil, errs.ErrArgs.WrapMsg("invalid query type")
 		}
 	}
+	if err := t.checkObjectAccess(ctx, req.Name, req.Query); err != nil {
+		return nil, err
+	}
 	expireTime, rawURL, err := t.s3dataBase.AccessURL(ctx, req.Name, t.defaultExpire, opt)
 	if err != nil {
 		return nil, err
@@ -284,8 +287,54 @@ func (t *thirdServer) CompleteFormData(ctx context.Context, req *third.CompleteF
 	return &third.CompleteFormDataResp{Url: t.apiAddress(req.UrlPrefix, mate.Name)}, nil
 }
 
+// apiAddress builds the object URL clients fetch, carrying the expiry and signature query.
 func (t *thirdServer) apiAddress(prefix, name string) string {
-	return prefix + name
+	exp := t.objectURLExpiry()
+	sig := signObjectName(t.config.Share.Secret, name, exp)
+	return prefix + name + "?" + objectSignExpQuery + "=" + strconv.FormatInt(exp, 10) +
+		"&" + objectSignSigQuery + "=" + sig
+}
+
+// objectURLExpiry returns the unix second expiry of a new object URL; zero means it never expires.
+func (t *thirdServer) objectURLExpiry() int64 {
+	if t.config.RpcConfig.Object.SignExpire <= 0 {
+		return 0
+	}
+	return time.Now().Add(t.config.RpcConfig.Object.SignExpire).Unix()
+}
+
+// checkObjectAccess allows a valid signature, or a legacy object created before the cutoff.
+func (t *thirdServer) checkObjectAccess(ctx context.Context, name string, query map[string]string) error {
+	if t.verifyObjectQuery(name, query) {
+		return nil
+	}
+	obj, err := t.s3dataBase.TakeObject(ctx, name)
+	if err != nil {
+		return err
+	}
+	if t.verifyObjectQuery(obj.Name, query) {
+		return nil
+	}
+	if cutoff := t.config.RpcConfig.Object.SignRequiredAfter; cutoff > 0 && obj.CreateTime.UnixMilli() < cutoff {
+		return nil
+	}
+	return errs.ErrNoPermission.WrapMsg("object url signature is required")
+}
+
+// verifyObjectQuery reports whether query carries an unexpired signature for name.
+func (t *thirdServer) verifyObjectQuery(name string, query map[string]string) bool {
+	sig := query[objectSignSigQuery]
+	if sig == "" {
+		return false
+	}
+	exp, err := strconv.ParseInt(query[objectSignExpQuery], 10, 64)
+	if err != nil {
+		return false
+	}
+	if exp != 0 && exp <= time.Now().Unix() {
+		return false
+	}
+	return verifyObjectSign(t.config.Share.Secret, name, exp, sig)
 }
 
 func (t *thirdServer) DeleteOutdatedData(ctx context.Context, req *third.DeleteOutdatedDataReq) (*third.DeleteOutdatedDataResp, error) {
