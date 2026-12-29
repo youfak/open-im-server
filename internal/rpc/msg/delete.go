@@ -18,7 +18,9 @@ import (
 	"context"
 
 	"github.com/openimsdk/open-im-server/v3/pkg/authverify"
+	"github.com/openimsdk/open-im-server/v3/pkg/common/servererrs"
 	"github.com/openimsdk/protocol/constant"
+	"github.com/openimsdk/protocol/conversation"
 	"github.com/openimsdk/protocol/msg"
 	"github.com/openimsdk/protocol/sdkws"
 	"github.com/openimsdk/tools/log"
@@ -64,17 +66,18 @@ func (m *msgServer) UserClearAllMsg(ctx context.Context, req *msg.UserClearAllMs
 	return &msg.UserClearAllMsgResp{}, nil
 }
 
+// DeleteMsgs deletes the given seqs from a conversation owned by req.UserID.
 func (m *msgServer) DeleteMsgs(ctx context.Context, req *msg.DeleteMsgsReq) (*msg.DeleteMsgsResp, error) {
 	if err := authverify.CheckAccess(ctx, req.UserID); err != nil {
+		return nil, err
+	}
+	conv, err := m.ownedConversation(ctx, req.ConversationID, req.UserID)
+	if err != nil {
 		return nil, err
 	}
 	isSyncSelf, isSyncOther := m.validateDeleteSyncOpt(req.DeleteSyncOpt)
 	if isSyncOther {
 		if err := m.MsgDatabase.DeleteMsgsPhysicalBySeqs(ctx, req.ConversationID, req.Seqs); err != nil {
-			return nil, err
-		}
-		conv, err := m.conversationClient.GetConversation(ctx, req.ConversationID, req.UserID)
-		if err != nil {
 			return nil, err
 		}
 		tips := &sdkws.DeleteMsgsTips{UserID: req.UserID, ConversationID: req.ConversationID, Seqs: req.Seqs}
@@ -90,6 +93,22 @@ func (m *msgServer) DeleteMsgs(ctx context.Context, req *msg.DeleteMsgsReq) (*ms
 		}
 	}
 	return &msg.DeleteMsgsResp{}, nil
+}
+
+// ownedConversation returns the conversation owned by ownerUserID, or ErrNoPermission.
+func (m *msgServer) ownedConversation(
+	ctx context.Context,
+	conversationID string,
+	ownerUserID string,
+) (*conversation.Conversation, error) {
+	conv, err := m.conversationClient.GetConversation(ctx, conversationID, ownerUserID)
+	if err != nil {
+		if servererrs.ErrRecordNotFound.Is(err) {
+			return nil, servererrs.ErrNoPermission.WrapMsg("conversation is not owned by the user")
+		}
+		return nil, err
+	}
+	return conv, nil
 }
 
 func (m *msgServer) DeleteMsgPhysicalBySeq(ctx context.Context, req *msg.DeleteMsgPhysicalBySeqReq) (*msg.DeleteMsgPhysicalBySeqResp, error) {
