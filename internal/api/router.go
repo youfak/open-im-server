@@ -431,6 +431,19 @@ func GinParseToken(authClient *rpcli.AuthClient) gin.HandlerFunc {
 	}
 }
 
+// requestToken returns the caller token from the token header or from an Authorization bearer header.
+func requestToken(c *gin.Context) string {
+	if token := c.Request.Header.Get(constant.Token); token != "" {
+		return token
+	}
+	const bearerPrefix = "Bearer "
+	auth := c.Request.Header.Get("Authorization")
+	if len(auth) > len(bearerPrefix) && strings.EqualFold(auth[:len(bearerPrefix)], bearerPrefix) {
+		return strings.TrimSpace(auth[len(bearerPrefix):])
+	}
+	return ""
+}
+
 // parseRequestToken resolves the caller from the token header and aborts when the token is missing or invalid.
 func parseRequestToken(c *gin.Context, authClient *rpcli.AuthClient) {
 	if _, ok := c.Get(constant.OperationID); !ok {
@@ -441,7 +454,7 @@ func parseRequestToken(c *gin.Context, authClient *rpcli.AuthClient) {
 		}
 		c.Set(constant.OperationID, operationID)
 	}
-	token := c.Request.Header.Get(constant.Token)
+	token := requestToken(c)
 	if token == "" {
 		log.ZWarn(c, "header get token error", servererrs.ErrArgs.WrapMsg("header must have token"))
 		apiresp.GinError(c, servererrs.ErrArgs.WrapMsg("header must have token"))
