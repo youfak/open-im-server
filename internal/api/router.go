@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-contrib/gzip"
 	"github.com/gin-gonic/gin"
@@ -397,6 +399,10 @@ func (x *internalApi) RpcInvoke(c *gin.Context) {
 	apiresp.GinSuccess(c, resp)
 }
 
+// objectRoutePath is the media route whose URLs are embedded in messages and fetched without a token.
+const objectRoutePath = "/object/*name"
+
+// GinParseToken authenticates the caller and rejects methods that have no self authenticating route.
 func GinParseToken(authClient *rpcli.AuthClient) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		switch c.Request.Method {
@@ -407,25 +413,50 @@ func GinParseToken(authClient *rpcli.AuthClient) gin.HandlerFunc {
 					return
 				}
 			}
-
-			token := c.Request.Header.Get(constant.Token)
-			if token == "" {
-				log.ZWarn(c, "header get token error", servererrs.ErrArgs.WrapMsg("header must have token"))
-				apiresp.GinError(c, servererrs.ErrArgs.WrapMsg("header must have token"))
-				c.Abort()
+			parseRequestToken(c, authClient)
+		case http.MethodGet:
+			// Media URLs are embedded in messages and fetched by clients that cannot set a token header.
+			if c.FullPath() == objectRoutePath {
+				c.Next()
 				return
 			}
-			resp, err := authClient.ParseToken(c, token)
-			if err != nil {
-				apiresp.GinError(c, err)
-				c.Abort()
-				return
-			}
-			c.Set(constant.OpUserPlatform, constant.PlatformIDToName(int(resp.PlatformID)))
-			c.Set(constant.OpUserID, resp.UserID)
+			parseRequestToken(c, authClient)
+		case http.MethodPut:
+			// The only PUT route reads the token from the header or the query and authenticates itself.
 			c.Next()
+		default:
+			apiresp.GinError(c, servererrs.ErrNoPermission.WrapMsg("method not allowed"))
+			c.Abort()
 		}
 	}
+}
+
+// parseRequestToken resolves the caller from the token header and aborts when the token is missing or invalid.
+func parseRequestToken(c *gin.Context, authClient *rpcli.AuthClient) {
+	if _, ok := c.Get(constant.OperationID); !ok {
+		// GinParseOperationID only fills the operationID for POST, but the rpc client always requires one.
+		operationID := c.Request.Header.Get(constant.OperationID)
+		if operationID == "" {
+			operationID = strconv.FormatInt(time.Now().UnixNano(), 10)
+		}
+		c.Set(constant.OperationID, operationID)
+	}
+	token := c.Request.Header.Get(constant.Token)
+	if token == "" {
+		log.ZWarn(c, "header get token error", servererrs.ErrArgs.WrapMsg("header must have token"))
+		apiresp.GinError(c, servererrs.ErrArgs.WrapMsg("header must have token"))
+		c.Abort()
+		return
+	}
+	resp, err := authClient.ParseToken(c, token)
+	if err != nil {
+		apiresp.GinError(c, err)
+		c.Abort()
+		return
+	}
+	c.Set(constant.OpUserPlatform, constant.PlatformIDToName(int(resp.PlatformID)))
+	c.Set(constant.OpUserID, resp.UserID)
+	c.Next()
 }
 
 func setGinIsAdmin(imAdminUserID []string) gin.HandlerFunc {
