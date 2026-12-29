@@ -47,7 +47,11 @@ func (m *msgServer) createStreamMsgHandler(ctx context.Context, msgData *sdkws.M
 	return m.StreamMsgDatabase.CreateStreamMsg(ctx, msgprocessor.GetConversationIDByMsg(msgData), msgData.ClientMsgID, streamMsg)
 }
 
+// AppendStreamMsg appends packets to a stream message of a conversation the caller takes part in.
 func (m *msgServer) AppendStreamMsg(ctx context.Context, req *msg.AppendStreamMsgReq) (*msg.AppendStreamMsgResp, error) {
+	if _, err := m.ownedConversation(ctx, req.ConversationID, mcontext.GetOpUserID(ctx)); err != nil {
+		return nil, err
+	}
 	end, err := m.StreamMsgDatabase.GetStreamMsgEnd(ctx, req.ConversationID, req.ClientMsgID)
 	if err != nil {
 		return nil, err
@@ -129,7 +133,11 @@ func (m *msgServer) modifyStreamMessage(ctx context.Context, conversationID stri
 	}
 }
 
+// GetStreamMsg returns a stream message of a conversation the caller takes part in.
 func (m *msgServer) GetStreamMsg(ctx context.Context, req *msg.GetStreamMsgReq) (*msg.GetStreamMsgResp, error) {
+	if _, err := m.ownedConversation(ctx, req.ConversationID, mcontext.GetOpUserID(ctx)); err != nil {
+		return nil, err
+	}
 	value, err := m.StreamMsgDatabase.GetStreamMsg(ctx, req.ConversationID, req.ClientMsgID)
 	if err == nil {
 		resp := msg.GetStreamMsgResp{
