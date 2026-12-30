@@ -17,8 +17,10 @@ package msg
 import (
 	"context"
 
+	"github.com/openimsdk/open-im-server/v3/internal/lifecycle"
 	"github.com/openimsdk/open-im-server/v3/pkg/authverify"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/servererrs"
+	"github.com/openimsdk/open-im-server/v3/pkg/common/storage/model"
 	"github.com/openimsdk/protocol/constant"
 	"github.com/openimsdk/protocol/conversation"
 	"github.com/openimsdk/protocol/msg"
@@ -76,6 +78,16 @@ func (m *msgServer) DeleteMsgs(ctx context.Context, req *msg.DeleteMsgsReq) (*ms
 		return nil, err
 	}
 	isSyncSelf, isSyncOther := m.validateDeleteSyncOpt(req.DeleteSyncOpt)
+	scope := lifecycle.ScopeForMe
+	if isSyncOther {
+		scope = lifecycle.ScopeForEveryone
+	}
+	// The server must decide the permission itself: hiding the control in a
+	// client is not a permission check, and a conversation record alone says
+	// nothing about who may remove the other party's messages.
+	if err := m.authorizeDelete(ctx, conv, req.UserID, scope, req.Seqs); err != nil {
+		return nil, err
+	}
 	if isSyncOther {
 		if err := m.MsgDatabase.DeleteMsgsPhysicalBySeqs(ctx, req.ConversationID, req.Seqs); err != nil {
 			return nil, err
@@ -93,6 +105,94 @@ func (m *msgServer) DeleteMsgs(ctx context.Context, req *msg.DeleteMsgsReq) (*ms
 		}
 	}
 	return &msg.DeleteMsgsResp{}, nil
+}
+
+// authorizeDelete refuses a deletion the caller is not allowed to make.
+//
+// The decision is taken from the stored messages and the server resolved
+// group role, never from anything the client supplied. Anything the policy
+// cannot interpret is refused.
+func (m *msgServer) authorizeDelete(ctx context.Context, conv *conversation.Conversation, userID string, scope lifecycle.Scope, seqs []int64) error {
+	targets, err := m.deleteTargets(ctx, conv.ConversationID, userID, seqs)
+	if err != nil {
+		return err
+	}
+	kind := conversationKind(conv.ConversationType)
+	role := lifecycle.GroupRoleUnknown
+	if kind == lifecycle.ConversationGroup {
+		role = m.groupRole(ctx, conv.GroupID, userID)
+	}
+	decision := lifecycle.AuthorizeDelete(scope, userID, kind, role, targets)
+	if decision.Allowed {
+		return nil
+	}
+	log.ZDebug(ctx, "DeleteMsgs refused", "conversationID", conv.ConversationID, "scope", scope,
+		"reason", decision.Reason, "seq", decision.DeniedSeq)
+	return servererrs.ErrNoPermission.WrapMsg("deletion is not allowed")
+}
+
+// deleteTargets resolves who sent each requested sequence. A sequence that
+// cannot be read stays unresolved, and the policy refuses it instead of
+// assuming anything about it.
+func (m *msgServer) deleteTargets(ctx context.Context, conversationID string, userID string, seqs []int64) ([]lifecycle.Target, error) {
+	if len(seqs) == 0 {
+		return nil, nil
+	}
+	msgs, err := m.MsgDatabase.GetMessageBySeqsDB(ctx, conversationID, userID, seqs)
+	if err != nil {
+		return nil, err
+	}
+	bySeq := make(map[int64]*model.MsgInfoModel, len(msgs))
+	for _, info := range msgs {
+		if info == nil || info.Msg == nil {
+			continue
+		}
+		bySeq[info.Msg.Seq] = info
+	}
+	targets := make([]lifecycle.Target, 0, len(seqs))
+	for _, seq := range seqs {
+		info, ok := bySeq[seq]
+		if !ok || info.Msg == nil || info.Msg.SendID == "" {
+			targets = append(targets, lifecycle.Target{Seq: seq})
+			continue
+		}
+		targets = append(targets, lifecycle.Target{Seq: seq, SendID: info.Msg.SendID, Found: true})
+	}
+	return targets, nil
+}
+
+// conversationKind maps the protocol conversation type onto the policy kind.
+// An unmapped type stays unknown and is therefore refused.
+func conversationKind(conversationType int32) lifecycle.ConversationKind {
+	switch conversationType {
+	case constant.SingleChatType:
+		return lifecycle.ConversationSingle
+	case constant.ReadGroupChatType, constant.WriteGroupChatType:
+		return lifecycle.ConversationGroup
+	case constant.NotificationChatType:
+		return lifecycle.ConversationNotification
+	default:
+		return lifecycle.ConversationUnknown
+	}
+}
+
+// groupRole resolves the caller's role from the server side. A role that
+// cannot be resolved stays unknown, which the policy refuses.
+func (m *msgServer) groupRole(ctx context.Context, groupID string, userID string) lifecycle.GroupRole {
+	member, err := m.GroupLocalCache.GetGroupMember(ctx, groupID, userID)
+	if err != nil || member == nil {
+		return lifecycle.GroupRoleUnknown
+	}
+	switch member.RoleLevel {
+	case constant.GroupOwner:
+		return lifecycle.GroupRoleOwner
+	case constant.GroupAdmin:
+		return lifecycle.GroupRoleAdmin
+	case constant.GroupOrdinaryUsers:
+		return lifecycle.GroupRoleMember
+	default:
+		return lifecycle.GroupRoleUnknown
+	}
 }
 
 // ownedConversation returns the conversation owned by ownerUserID, or ErrNoPermission.
