@@ -123,9 +123,16 @@ type ObjectReview struct {
 	ObjectID string
 	State    e2eestore.AttachmentState
 
-	// References is the AUTHORITATIVE set, read with ListReferences.
+	// References is the AUTHORITATIVE set, read with ListReferences. It holds
+	// every stored row, including the tombstones of the references that were
+	// revoked or destroyed.
 	References []*e2eestore.AttachmentReference
-	// Blocking is the subset of References that blocks this reclamation.
+	// Valid is the subset of References that still holds the object.
+	Valid []*e2eestore.AttachmentReference
+	// Invalid is the subset that no longer holds it: access was revoked, the
+	// reference was destroyed, or its own access window ended.
+	Invalid []*e2eestore.AttachmentReference
+	// Blocking is the subset of Valid that blocks this reclamation.
 	Blocking []*e2eestore.AttachmentReference
 
 	// AdvisoryCount is what the counter says. It is never used for a decision.
@@ -233,7 +240,16 @@ func (r *Reviewer) reviewObject(
 		MayReclaim:         true,
 	}
 
+	now := r.now()
 	for _, ref := range refs {
+		// Only a reference that still holds the object can block a physical
+		// reclamation (ADR 0014 section 4.6). A revoked, destroyed or expired
+		// reference is kept as a record of what happened and blocks nothing.
+		if !ref.BlocksReclaim(now) {
+			review.Invalid = append(review.Invalid, ref)
+			continue
+		}
+		review.Valid = append(review.Valid, ref)
 		// A derived link that points at a member of the reviewed group is the
 		// group itself, not a blocker: it is reclaimed together with the group.
 		if ref.Kind == e2eestore.AttachmentReferenceDerived && group[ref.HolderID] {
@@ -359,6 +375,12 @@ func (r *Reviewer) collectGroup(ctx context.Context, objectID string) ([]string,
 			if ref.Kind != e2eestore.AttachmentReferenceDerived {
 				continue
 			}
+			// A derived link that no longer holds the object is not followed:
+			// a destroyed link must never make an object part of a group
+			// reclamation. The object is then left to its own review.
+			if !ref.BlocksReclaim(r.now()) {
+				continue
+			}
 			if seen[ref.HolderID] {
 				continue
 			}
@@ -401,18 +423,23 @@ func ValidateDerivedLink(original, derived *e2eestore.AttachmentObject) error {
 //
 // It is the only sanctioned way to create a derived link, because it validates
 // the link before the authoritative set is written.
-func (r *Reviewer) AddDerivedReference(ctx context.Context, originalID, derivedID string) error {
+func (r *Reviewer) AddDerivedReference(
+	ctx context.Context,
+	originalID, derivedID string,
+) (*e2eestore.AttachmentReference, error) {
 	original, err := r.store.GetObject(ctx, originalID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	derived, err := r.store.GetObject(ctx, derivedID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := ValidateDerivedLink(original, derived); err != nil {
-		return err
+		return nil, err
 	}
+	// The store generates the reference identifier and copies the attachment
+	// identifier from the object record; a caller never supplies either.
 	return r.store.AddReference(ctx, &e2eestore.AttachmentReference{
 		ObjectID:  originalID,
 		Kind:      e2eestore.AttachmentReferenceDerived,
@@ -433,11 +460,18 @@ func (r *Reviewer) RemoveUserReferences(ctx context.Context, objectID, userID st
 		return 0, err
 	}
 	removed := 0
+	now := r.now()
 	for _, ref := range refs {
 		if ref.Kind == e2eestore.AttachmentReferenceDerived {
 			continue
 		}
 		if ref.UserID != userID {
+			continue
+		}
+		// A reference that no longer holds the object is left as it is: it
+		// already blocks nothing, and its record is what a device needs in
+		// order to learn what happened to it.
+		if !ref.BlocksReclaim(now) {
 			continue
 		}
 		if err := r.store.RemoveReference(ctx, ref); err != nil {
@@ -461,11 +495,18 @@ func (r *Reviewer) RemoveMessageReferences(ctx context.Context, objectID, conver
 		return 0, err
 	}
 	removed := 0
+	now := r.now()
 	for _, ref := range refs {
 		if ref.Kind == e2eestore.AttachmentReferenceDerived {
 			continue
 		}
 		if ref.ConversationID != conversationID || ref.Seq != seq {
+			continue
+		}
+		// A reference that no longer holds the object is left as it is: it
+		// already blocks nothing, and its record is what a device needs in
+		// order to learn what happened to it.
+		if !ref.BlocksReclaim(now) {
 			continue
 		}
 		if err := r.store.RemoveReference(ctx, ref); err != nil {

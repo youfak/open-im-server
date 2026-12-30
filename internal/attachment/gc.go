@@ -704,6 +704,15 @@ func (w *Worker) runOne(
 		if errors.Is(err, ErrDeadLetter) {
 			return OutcomeUnspecified, 0, nil
 		}
+		if errors.Is(err, ErrReclaimBlockedByReferences) {
+			// A valid reference appeared after the review. The task must not
+			// consume an attempt and must not back off: it stays due, and a
+			// later pass reads the authoritative reference set again. Consuming
+			// an attempt here would dead-letter a task that can still succeed.
+			w.logger.Info(ctx, "attachment gc: physical deletion refused, a valid reference exists",
+				"taskID", task.TaskID, "objectID", task.ObjectID)
+			return OutcomeUnspecified, 0, nil
+		}
 		// The attempt must still be counted, otherwise a task that can never
 		// start stays due forever and is retried on every pass.
 		if abandonErr := w.manager.AbandonTask(ctx, task.TaskID, err); abandonErr != nil {

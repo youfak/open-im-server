@@ -232,7 +232,7 @@ func TestDeletePendingRefusesNewReferences(t *testing.T) {
 		Seq:            1,
 		UserID:         "owner-1",
 	}
-	if err := store.AddReference(ctx, first); err != nil {
+	if _, err := store.AddReference(ctx, first); err != nil {
 		t.Fatalf("a reference on an ACTIVE object must be accepted: %v", err)
 	}
 
@@ -240,7 +240,7 @@ func TestDeletePendingRefusesNewReferences(t *testing.T) {
 		t.Fatalf("delete request: %v", err)
 	}
 
-	if err := store.AddReference(ctx, first); !errors.Is(err, e2eestore.ErrReferenceRejected) {
+	if _, err := store.AddReference(ctx, first); !errors.Is(err, e2eestore.ErrReferenceRejected) {
 		t.Errorf("a repeated reference after revocation: got %v, want ErrReferenceRejected", err)
 	}
 	forward := &e2eestore.AttachmentReference{
@@ -250,7 +250,7 @@ func TestDeletePendingRefusesNewReferences(t *testing.T) {
 		Seq:            1,
 		UserID:         "owner-1",
 	}
-	if err := store.AddReference(ctx, forward); !errors.Is(err, e2eestore.ErrReferenceRejected) {
+	if _, err := store.AddReference(ctx, forward); !errors.Is(err, e2eestore.ErrReferenceRejected) {
 		t.Errorf("a forward after revocation: got %v, want ErrReferenceRejected", err)
 	}
 }

@@ -163,7 +163,16 @@ func (m *AttachmentMemory) CreateObject(ctx context.Context, o *AttachmentObject
 		}
 		return ErrDuplicate
 	}
-	m.objects[o.ObjectID] = cloneAttachmentObject(o)
+	if o.AttachmentID != "" {
+		return ErrAttachmentIDNotServerGenerated
+	}
+	id, err := newAttachmentID()
+	if err != nil {
+		return err
+	}
+	next := cloneAttachmentObject(o)
+	next.AttachmentID = id
+	m.objects[o.ObjectID] = next
 	return nil
 }
 
@@ -334,25 +343,197 @@ func (m *AttachmentMemory) AbortUploadSession(ctx context.Context, uploadID stri
 	return nil
 }
 
-func (m *AttachmentMemory) AddReference(ctx context.Context, r *AttachmentReference) error {
+func (m *AttachmentMemory) AddReference(ctx context.Context, r *AttachmentReference) (*AttachmentReference, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if r.ReferenceID != "" {
+		return nil, ErrReferenceIDNotServerGenerated
+	}
+	if r.State != AttachmentReferenceStateUnspecified && r.State != AttachmentReferenceStateActive {
+		return nil, ErrReferenceStateInvalid
+	}
 	o, ok := m.objects[r.ObjectID]
 	if !ok {
-		return ErrNotFound
+		return nil, ErrNotFound
 	}
 	if !o.State.AcceptsReferences() {
-		return ErrReferenceRejected
+		return nil, ErrReferenceRejected
+	}
+	if r.AttachmentID != "" && r.AttachmentID != o.AttachmentID {
+		return nil, ErrReferenceIdentityMismatch
 	}
 	key := referenceKey(r)
 	for _, existing := range m.refs[r.ObjectID] {
 		if referenceKey(existing) == key {
-			return nil
+			// A repeated submission returns the record that already exists. A
+			// revoked or destroyed reference is never revived by a retry.
+			return cloneReference(existing), nil
 		}
 	}
-	m.refs[r.ObjectID] = append(m.refs[r.ObjectID], cloneReference(r))
+	id, err := newReferenceID()
+	if err != nil {
+		return nil, err
+	}
+	if m.referenceByIDLocked(id) != nil {
+		return nil, ErrIdentifierCollision
+	}
+	stored := cloneReference(r)
+	stored.ReferenceID = id
+	stored.AttachmentID = o.AttachmentID
+	stored.State = AttachmentReferenceStateActive
+	if stored.UpdatedAt == 0 {
+		stored.UpdatedAt = stored.CreatedAt
+	}
+	m.refs[r.ObjectID] = append(m.refs[r.ObjectID], stored)
 	m.refCount[r.ObjectID]++
+	return cloneReference(stored), nil
+}
+
+// referenceByIDLocked finds a reference by its server generated identifier.
+// The caller holds the mutex.
+func (m *AttachmentMemory) referenceByIDLocked(referenceID string) *AttachmentReference {
+	if referenceID == "" {
+		return nil
+	}
+	for _, list := range m.refs {
+		for _, r := range list {
+			if r.ReferenceID == referenceID {
+				return r
+			}
+		}
+	}
 	return nil
+}
+
+func (m *AttachmentMemory) GetReference(ctx context.Context, referenceID string) (*AttachmentReference, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r := m.referenceByIDLocked(referenceID)
+	if r == nil {
+		return nil, ErrNotFound
+	}
+	return cloneReference(r), nil
+}
+
+func (m *AttachmentMemory) RevokeReferenceAccess(
+	ctx context.Context,
+	referenceID, reason string,
+	nowMs int64,
+) (*AttachmentReference, error) {
+	if !ValidReferenceReason(reason) {
+		return nil, ErrReferenceStateInvalid
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current := m.referenceByIDLocked(referenceID)
+	if current == nil {
+		return nil, ErrNotFound
+	}
+	// A destroyed reference stays destroyed, and an already revoked reference
+	// keeps the reason it was revoked with: neither is rewritten by a retry.
+	if current.State != AttachmentReferenceStateActive {
+		return cloneReference(current), nil
+	}
+	next := cloneReference(current)
+	next.State = AttachmentReferenceStateAccessRevoked
+	next.RevokeReason = reason
+	next.UpdatedAt = nowMs
+	m.replaceReferenceLocked(next)
+	return cloneReference(next), nil
+}
+
+func (m *AttachmentMemory) DestroyReference(
+	ctx context.Context,
+	referenceID string,
+	nowMs int64,
+) (*AttachmentReference, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current := m.referenceByIDLocked(referenceID)
+	if current == nil {
+		return nil, ErrNotFound
+	}
+	// Destroying twice must not advance the version a second time: a device
+	// that already applied the destruction must not be told to apply a newer
+	// one.
+	if current.State == AttachmentReferenceStateDestroyed {
+		return cloneReference(current), nil
+	}
+	next := cloneReference(current)
+	next.State = AttachmentReferenceStateDestroyed
+	next.DestroyVersion = current.DestroyVersion + 1
+	next.DestroyedAt = nowMs
+	next.UpdatedAt = nowMs
+	m.replaceReferenceLocked(next)
+	return cloneReference(next), nil
+}
+
+// replaceReferenceLocked overwrites the stored record that carries the same
+// server generated identifier. The caller holds the mutex.
+func (m *AttachmentMemory) replaceReferenceLocked(next *AttachmentReference) {
+	list := m.refs[next.ObjectID]
+	for i, existing := range list {
+		if existing.ReferenceID == next.ReferenceID {
+			m.refs[next.ObjectID][i] = next
+			return
+		}
+	}
+}
+
+func (m *AttachmentMemory) MigrateReferenceIdentity(ctx context.Context, limit int) (int, int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	objects, references := 0, 0
+	for _, o := range m.objects {
+		if limit > 0 && objects >= limit {
+			break
+		}
+		if o.AttachmentID != "" {
+			continue
+		}
+		id, err := newAttachmentID()
+		if err != nil {
+			return objects, references, err
+		}
+		o.AttachmentID = id
+		objects++
+	}
+	// A stable order keeps a bounded run reproducible.
+	objectIDs := make([]string, 0, len(m.refs))
+	for objectID := range m.refs {
+		objectIDs = append(objectIDs, objectID)
+	}
+	sort.Strings(objectIDs)
+	for _, objectID := range objectIDs {
+		for _, r := range m.refs[objectID] {
+			if limit > 0 && references >= limit {
+				return objects, references, nil
+			}
+			if r.ReferenceID != "" {
+				continue
+			}
+			o, ok := m.objects[r.ObjectID]
+			if !ok {
+				return objects, references, ErrNotFound
+			}
+			if o.AttachmentID == "" {
+				return objects, references, ErrMigrationObjectNotMigrated
+			}
+			id, err := newReferenceID()
+			if err != nil {
+				return objects, references, err
+			}
+			if m.referenceByIDLocked(id) != nil {
+				return objects, references, ErrIdentifierCollision
+			}
+			// The state is deliberately left untouched: a migrated row still
+			// blocks a reclamation and still grants no access.
+			r.ReferenceID = id
+			r.AttachmentID = o.AttachmentID
+			references++
+		}
+	}
+	return objects, references, nil
 }
 
 func (m *AttachmentMemory) RemoveReference(ctx context.Context, r *AttachmentReference) error {

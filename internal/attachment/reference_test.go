@@ -45,7 +45,7 @@ func newReclaimableObject(t *testing.T, store e2eestore.AttachmentStore, objectI
 
 func addTestReference(t *testing.T, store e2eestore.AttachmentStore, r *e2eestore.AttachmentReference) {
 	t.Helper()
-	if err := store.AddReference(context.Background(), r); err != nil {
+	if _, err := store.AddReference(context.Background(), r); err != nil {
 		t.Fatalf("add reference %v on %s: %v", r.Kind, r.ObjectID, err)
 	}
 }
@@ -484,7 +484,7 @@ func TestRemoveUserReferencesNeverTouchesADerivedLink(t *testing.T) {
 		LifecycleVersion:    1,
 	})
 	r := newTestReviewer(store, nil)
-	if err := r.AddDerivedReference(ctx, "obj", "thumb"); err != nil {
+	if _, err := r.AddDerivedReference(ctx, "obj", "thumb"); err != nil {
 		t.Fatalf("add derived reference: %v", err)
 	}
 	addTestReference(t, store, &e2eestore.AttachmentReference{
@@ -587,7 +587,7 @@ func TestDerivedGroupIsReclaimedTogether(t *testing.T) {
 		LifecycleVersion:      1,
 	})
 	r := newTestReviewer(store, nil)
-	if err := r.AddDerivedReference(ctx, "obj", "thumb"); err != nil {
+	if _, err := r.AddDerivedReference(ctx, "obj", "thumb"); err != nil {
 		t.Fatalf("add derived reference: %v", err)
 	}
 	revokeAccess(t, store, "obj", "thumb")
@@ -627,7 +627,7 @@ func TestDerivedGroupIsReclaimedTogether(t *testing.T) {
 		LifecycleVersion:      1,
 	})
 	r2 := newTestReviewer(other, nil)
-	if err := r2.AddDerivedReference(ctx, "obj", "thumb"); err != nil {
+	if _, err := r2.AddDerivedReference(ctx, "obj", "thumb"); err != nil {
 		t.Fatalf("add derived reference: %v", err)
 	}
 	addTestReference(t, other, &e2eestore.AttachmentReference{
@@ -703,7 +703,7 @@ func TestDerivedLinkAcrossAccountOrAttachmentIsRefused(t *testing.T) {
 		LifecycleVersion:    1,
 	})
 	r := newTestReviewer(store, nil)
-	if err := r.AddDerivedReference(ctx, "obj", "thumb"); !errors.Is(err, ErrDerivedCrossAccount) {
+	if _, err := r.AddDerivedReference(ctx, "obj", "thumb"); !errors.Is(err, ErrDerivedCrossAccount) {
 		t.Errorf("AddDerivedReference across accounts: got %v, want ErrDerivedCrossAccount", err)
 	}
 
@@ -800,7 +800,7 @@ func TestAnOversizedGroupIsRefused(t *testing.T) {
 			DerivedFromObjectID: fmt.Sprintf("obj-%d", i-1),
 			LifecycleVersion:    1,
 		})
-		if err := r.AddDerivedReference(ctx, fmt.Sprintf("obj-%d", i-1), id); err != nil {
+		if _, err := r.AddDerivedReference(ctx, fmt.Sprintf("obj-%d", i-1), id); err != nil {
 			t.Fatalf("link %d: %v", i, err)
 		}
 	}

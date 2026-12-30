@@ -180,7 +180,7 @@ func TestADueDestructionRevokesAccessEvenWhileAReferenceStillBlocksIt(t *testing
 		State:               e2eestore.AttachmentStateBound,
 		AttachmentDestroyAt: 1_500,
 	})
-	if err := store.AddReference(ctx, &e2eestore.AttachmentReference{
+	if _, err := store.AddReference(ctx, &e2eestore.AttachmentReference{
 		ObjectID:       "obj-1",
 		Kind:           e2eestore.AttachmentReferenceMessage,
 		ConversationID: "c1",

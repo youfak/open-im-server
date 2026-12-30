@@ -32,7 +32,14 @@ import (
 // an accident.
 var reviewedAttachmentFields = map[string][]string{
 	"AttachmentObject": {
-		"ObjectID", "OwnerUserID", "OwnerDeviceID",
+		"ObjectID",
+		// Reviewed 2026-12-30 (T10.20, ADR 0015): the server generated
+		// identifier of the logical attachment. It is an opaque random value
+		// that is independent of ObjectID and of every referenceID, it is not
+		// a credential, and it carries no key, no file name, no MIME type, no
+		// plaintext hash and no media property.
+		"AttachmentID",
+		"OwnerUserID", "OwnerDeviceID",
 		"Provider", "Bucket", "ObjectKey", "VersionID",
 		"ContainerVersion", "CiphertextLength", "ChunkSize", "Role",
 		"DerivedFromObjectID",
@@ -53,7 +60,20 @@ var reviewedAttachmentFields = map[string][]string{
 		"ProviderUploadID", "ChecksumAlgorithm", "CiphertextChecksum",
 	},
 	"AttachmentReference": {
-		"ObjectID", "Kind", "ConversationID", "Seq", "UserID", "HolderID", "CreatedAt",
+		"ObjectID", "Kind",
+		// Reviewed 2026-12-30 (T10.20, ADR 0014): the server generated
+		// reference identifier, the attachment identifier copied from the
+		// object record, the client message identifier a device needs in order
+		// to attach a reference level event to the message it holds, and the
+		// reference level access, expiry and deletion state. None of them is an
+		// attachment key, an original file name, an original MIME type, a
+		// plaintext hash or a media property, and the client message
+		// identifier is never used for authorization or for the idempotency of
+		// an authoritative decision.
+		"ReferenceID", "AttachmentID", "ClientMsgID",
+		"ConversationID", "Seq", "UserID", "HolderID",
+		"State", "ExpiresAt", "DestroyVersion", "DestroyedAt", "RevokeReason",
+		"CreatedAt", "UpdatedAt",
 	},
 	"AttachmentDeleteTask": {
 		"TaskID", "ObjectID", "IdempotencyKey",
@@ -63,6 +83,14 @@ var reviewedAttachmentFields = map[string][]string{
 	},
 	"AttachmentLifecycleEvent": {
 		"ObjectID", "Kind", "OccurredAt", "LifecycleVersion", "ConversationID", "Seq",
+		// Reviewed 2026-12-30 (T10.20, protocol slice S1): the reference level
+		// fields of the protocol event. They carry identifiers, an unsigned
+		// storage deadline, a monotonic destroy version, a stable machine
+		// readable reason and a resend request identifier. None of them is an
+		// attachment key, an original file name, an original MIME type, a
+		// plaintext hash or a media property.
+		"ReferenceID", "AttachmentID", "ClientMsgID",
+		"StorageExpiresAt", "DestroyVersion", "Reason", "RequestID",
 	},
 	"AttachmentUsage": {
 		"Scope", "Day",
@@ -235,7 +263,7 @@ func TestReferenceIsRejectedOnceDeletionStarted(t *testing.T) {
 	if err := m.CreateObject(ctx, o); err != nil {
 		t.Fatal(err)
 	}
-	err := m.AddReference(ctx, &AttachmentReference{
+	_, err := m.AddReference(ctx, &AttachmentReference{
 		ObjectID:       "obj-1",
 		Kind:           AttachmentReferenceForward,
 		ConversationID: "conv-1",
@@ -260,7 +288,7 @@ func TestReferenceIdentityIsIdempotentAndRemovable(t *testing.T) {
 		Seq:            7,
 	}
 	for i := 0; i < 3; i++ {
-		if err := m.AddReference(ctx, ref); err != nil {
+		if _, err := m.AddReference(ctx, ref); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -272,7 +300,7 @@ func TestReferenceIdentityIsIdempotentAndRemovable(t *testing.T) {
 		t.Fatalf("a repeated reference must not create a second one, got %d", len(list))
 	}
 	// A forward of the same message is a different reference.
-	if err := m.AddReference(ctx, &AttachmentReference{
+	if _, err := m.AddReference(ctx, &AttachmentReference{
 		ObjectID:       "obj-1",
 		Kind:           AttachmentReferenceForward,
 		ConversationID: "conv-1",
@@ -303,7 +331,7 @@ func TestAuthoritativeReferencesSurviveACounterThatDrifted(t *testing.T) {
 	if err := m.CreateObject(ctx, newAttachmentObject("obj-1", "user-a")); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.AddReference(ctx, &AttachmentReference{
+	if _, err := m.AddReference(ctx, &AttachmentReference{
 		ObjectID:       "obj-1",
 		Kind:           AttachmentReferenceMessage,
 		ConversationID: "conv-1",

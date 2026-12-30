@@ -16,6 +16,7 @@ package e2eestore
 
 import (
 	"context"
+	"errors"
 
 	"github.com/openimsdk/tools/db/mongoutil"
 	"github.com/openimsdk/tools/errs"
@@ -41,7 +42,10 @@ const (
 )
 
 type attachmentObjectDoc struct {
-	ObjectID              string                  `bson:"object_id"`
+	ObjectID string `bson:"object_id"`
+	// AttachmentID is omitted while absent, so a record written before
+	// identifiers existed does not pretend to carry one.
+	AttachmentID          string                  `bson:"attachment_id,omitempty"`
 	OwnerUserID           string                  `bson:"owner_user_id"`
 	OwnerDeviceID         string                  `bson:"owner_device_id"`
 	Provider              string                  `bson:"provider"`
@@ -88,13 +92,25 @@ type attachmentSessionDoc struct {
 }
 
 type attachmentReferenceDoc struct {
-	ObjectID       string                  `bson:"object_id"`
-	Kind           AttachmentReferenceKind `bson:"kind"`
-	ConversationID string                  `bson:"conversation_id"`
-	Seq            int64                   `bson:"seq"`
-	UserID         string                  `bson:"user_id"`
-	HolderID       string                  `bson:"holder_id"`
-	CreatedAt      int64                   `bson:"created_at"`
+	ObjectID string                  `bson:"object_id"`
+	Kind     AttachmentReferenceKind `bson:"kind"`
+	// The server generated identifiers are omitted while absent, so the sparse
+	// unique index on reference_id never sees an empty value and the rows
+	// written before identifiers existed cannot collide with one another.
+	ReferenceID    string                   `bson:"reference_id,omitempty"`
+	AttachmentID   string                   `bson:"attachment_id,omitempty"`
+	ClientMsgID    string                   `bson:"client_msg_id,omitempty"`
+	ConversationID string                   `bson:"conversation_id"`
+	Seq            int64                    `bson:"seq"`
+	UserID         string                   `bson:"user_id"`
+	HolderID       string                   `bson:"holder_id"`
+	State          AttachmentReferenceState `bson:"state"`
+	ExpiresAt      int64                    `bson:"expires_at"`
+	DestroyVersion int64                    `bson:"destroy_version"`
+	DestroyedAt    int64                    `bson:"destroyed_at"`
+	RevokeReason   string                   `bson:"revoke_reason,omitempty"`
+	CreatedAt      int64                    `bson:"created_at"`
+	UpdatedAt      int64                    `bson:"updated_at"`
 }
 
 type attachmentDeleteTaskDoc struct {
@@ -120,6 +136,15 @@ type attachmentLifecycleEventDoc struct {
 	LifecycleVersion int64  `bson:"lifecycle_version"`
 	ConversationID   string `bson:"conversation_id"`
 	Seq              int64  `bson:"seq"`
+	// The reference level fields are omitted while absent: an absent field and
+	// a zero value must never be confused.
+	ReferenceID      string `bson:"reference_id,omitempty"`
+	AttachmentID     string `bson:"attachment_id,omitempty"`
+	ClientMsgID      string `bson:"client_msg_id,omitempty"`
+	StorageExpiresAt uint64 `bson:"storage_expires_at,omitempty"`
+	DestroyVersion   uint64 `bson:"destroy_version,omitempty"`
+	Reason           string `bson:"reason,omitempty"`
+	RequestID        string `bson:"request_id,omitempty"`
 }
 
 type attachmentUsageDoc struct {
@@ -204,6 +229,13 @@ func NewAttachmentMongo(db *mongo.Database) (*AttachmentMongo, error) {
 		mongo.IndexModel{
 			Keys: bson.D{{Key: "state", Value: 1}, {Key: "attachment_destroy_at", Value: 1}},
 		},
+		// Serves the attachment_id lookup and the migration pass. It must NOT
+		// be unique: once a derived object has an upload path of its own
+		// (KI-94), an original and its derived objects share one attachmentID.
+		mongo.IndexModel{
+			Keys:    bson.D{{Key: "attachment_id", Value: 1}},
+			Options: options.Index().SetSparse(true),
+		},
 	); err != nil {
 		return nil, err
 	}
@@ -226,6 +258,17 @@ func NewAttachmentMongo(db *mongo.Database) (*AttachmentMongo, error) {
 				{Key: "holder_id", Value: 1},
 			},
 			Options: options.Index().SetUnique(true),
+		},
+		// One server generated reference identifier exists at most once. It is
+		// sparse on purpose: the rows written before identifiers existed carry
+		// no value and must not collide with one another.
+		mongo.IndexModel{
+			Keys:    bson.D{{Key: "reference_id", Value: 1}},
+			Options: options.Index().SetUnique(true).SetSparse(true),
+		},
+		// Serves the reference level state queries of one object.
+		mongo.IndexModel{
+			Keys: bson.D{{Key: "object_id", Value: 1}, {Key: "state", Value: 1}},
 		},
 	); err != nil {
 		return nil, err
@@ -274,6 +317,7 @@ func NewAttachmentMongo(db *mongo.Database) (*AttachmentMongo, error) {
 func attachmentObjectToDoc(o *AttachmentObject) attachmentObjectDoc {
 	return attachmentObjectDoc{
 		ObjectID:              o.ObjectID,
+		AttachmentID:          o.AttachmentID,
 		OwnerUserID:           o.OwnerUserID,
 		OwnerDeviceID:         o.OwnerDeviceID,
 		Provider:              o.Provider,
@@ -299,6 +343,7 @@ func attachmentObjectToDoc(o *AttachmentObject) attachmentObjectDoc {
 func docToAttachmentObject(d *attachmentObjectDoc) *AttachmentObject {
 	return &AttachmentObject{
 		ObjectID:              d.ObjectID,
+		AttachmentID:          d.AttachmentID,
 		OwnerUserID:           d.OwnerUserID,
 		OwnerDeviceID:         d.OwnerDeviceID,
 		Provider:              d.Provider,
@@ -369,11 +414,20 @@ func attachmentReferenceToDoc(r *AttachmentReference) attachmentReferenceDoc {
 	return attachmentReferenceDoc{
 		ObjectID:       r.ObjectID,
 		Kind:           r.Kind,
+		ReferenceID:    r.ReferenceID,
+		AttachmentID:   r.AttachmentID,
+		ClientMsgID:    r.ClientMsgID,
 		ConversationID: r.ConversationID,
 		Seq:            r.Seq,
 		UserID:         r.UserID,
 		HolderID:       r.HolderID,
+		State:          r.State,
+		ExpiresAt:      r.ExpiresAt,
+		DestroyVersion: r.DestroyVersion,
+		DestroyedAt:    r.DestroyedAt,
+		RevokeReason:   r.RevokeReason,
 		CreatedAt:      r.CreatedAt,
+		UpdatedAt:      r.UpdatedAt,
 	}
 }
 
@@ -381,11 +435,20 @@ func docToAttachmentReference(d *attachmentReferenceDoc) *AttachmentReference {
 	return &AttachmentReference{
 		ObjectID:       d.ObjectID,
 		Kind:           d.Kind,
+		ReferenceID:    d.ReferenceID,
+		AttachmentID:   d.AttachmentID,
+		ClientMsgID:    d.ClientMsgID,
 		ConversationID: d.ConversationID,
 		Seq:            d.Seq,
 		UserID:         d.UserID,
 		HolderID:       d.HolderID,
+		State:          d.State,
+		ExpiresAt:      d.ExpiresAt,
+		DestroyVersion: d.DestroyVersion,
+		DestroyedAt:    d.DestroyedAt,
+		RevokeReason:   d.RevokeReason,
 		CreatedAt:      d.CreatedAt,
+		UpdatedAt:      d.UpdatedAt,
 	}
 }
 
@@ -433,6 +496,13 @@ func docToAttachmentLifecycleEvent(d *attachmentLifecycleEventDoc) *AttachmentLi
 		LifecycleVersion: d.LifecycleVersion,
 		ConversationID:   d.ConversationID,
 		Seq:              d.Seq,
+		ReferenceID:      d.ReferenceID,
+		AttachmentID:     d.AttachmentID,
+		ClientMsgID:      d.ClientMsgID,
+		StorageExpiresAt: d.StorageExpiresAt,
+		DestroyVersion:   d.DestroyVersion,
+		Reason:           d.Reason,
+		RequestID:        d.RequestID,
 	}
 }
 
@@ -454,7 +524,16 @@ func docToAttachmentUsage(d *attachmentUsageDoc) *AttachmentUsage {
 // resolved by reading the stored winner, so a client can never bind a
 // reference another account already owns.
 func (m *AttachmentMongo) CreateObject(ctx context.Context, o *AttachmentObject) error {
-	if err := mongoutil.InsertOne(ctx, m.objects, attachmentObjectToDoc(o)); err != nil {
+	if o.AttachmentID != "" {
+		return ErrAttachmentIDNotServerGenerated
+	}
+	id, err := newAttachmentID()
+	if err != nil {
+		return err
+	}
+	next := *o
+	next.AttachmentID = id
+	if err := mongoutil.InsertOne(ctx, m.objects, attachmentObjectToDoc(&next)); err != nil {
 		if !isDuplicateKeyError(err) {
 			return wrapStoreError("create attachment object", err)
 		}
@@ -676,21 +755,241 @@ func (m *AttachmentMongo) AbortUploadSession(ctx context.Context, uploadID strin
 // created concurrently with a transition into DELETE_PENDING. That is why a
 // deletion must re-check ListReferences authoritatively before it deletes
 // anything; this store does not promise cross-collection atomicity.
-func (m *AttachmentMongo) AddReference(ctx context.Context, r *AttachmentReference) error {
+func (m *AttachmentMongo) AddReference(ctx context.Context, r *AttachmentReference) (*AttachmentReference, error) {
+	if r.ReferenceID != "" {
+		return nil, ErrReferenceIDNotServerGenerated
+	}
+	if r.State != AttachmentReferenceStateUnspecified && r.State != AttachmentReferenceStateActive {
+		return nil, ErrReferenceStateInvalid
+	}
 	o, err := m.GetObject(ctx, r.ObjectID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !o.State.AcceptsReferences() {
-		return ErrReferenceRejected
+		return nil, ErrReferenceRejected
 	}
-	if err := mongoutil.InsertOne(ctx, m.references, attachmentReferenceToDoc(r)); err != nil {
-		if isDuplicateKeyError(err) {
-			return nil
+	if r.AttachmentID != "" && r.AttachmentID != o.AttachmentID {
+		return nil, ErrReferenceIdentityMismatch
+	}
+	id, err := newReferenceID()
+	if err != nil {
+		return nil, err
+	}
+	stored := *r
+	stored.ReferenceID = id
+	stored.AttachmentID = o.AttachmentID
+	stored.State = AttachmentReferenceStateActive
+	if stored.UpdatedAt == 0 {
+		stored.UpdatedAt = stored.CreatedAt
+	}
+	if err := mongoutil.InsertOne(ctx, m.references, attachmentReferenceToDoc(&stored)); err != nil {
+		if !isDuplicateKeyError(err) {
+			return nil, wrapStoreError("add attachment reference", err)
 		}
-		return wrapStoreError("add attachment reference", err)
+		// The unique index on the reference identity makes a repeated
+		// submission idempotent without a read-then-write race. A duplicate may
+		// also come from the unique reference_id index, which can only be a
+		// collision and must never be resolved by reusing the existing record.
+		existing, findErr := m.findReferenceByIdentity(ctx, &stored)
+		if findErr != nil {
+			if errors.Is(findErr, ErrNotFound) {
+				return nil, ErrIdentifierCollision
+			}
+			return nil, findErr
+		}
+		// A revoked or destroyed reference is never revived by a retry.
+		return existing, nil
 	}
-	return nil
+	return &stored, nil
+}
+
+// findReferenceByIdentity returns the stored record of one reference identity.
+func (m *AttachmentMongo) findReferenceByIdentity(ctx context.Context, r *AttachmentReference) (*AttachmentReference, error) {
+	doc, err := mongoutil.FindOne[*attachmentReferenceDoc](ctx, m.references, bson.M{
+		"object_id":       r.ObjectID,
+		"kind":            r.Kind,
+		"conversation_id": r.ConversationID,
+		"seq":             r.Seq,
+		"user_id":         r.UserID,
+		"holder_id":       r.HolderID,
+	})
+	if err != nil {
+		if isNotFoundError(err) {
+			return nil, ErrNotFound
+		}
+		return nil, wrapStoreError("find attachment reference", err)
+	}
+	return docToAttachmentReference(doc), nil
+}
+
+func (m *AttachmentMongo) GetReference(ctx context.Context, referenceID string) (*AttachmentReference, error) {
+	if referenceID == "" {
+		return nil, ErrNotFound
+	}
+	doc, err := mongoutil.FindOne[*attachmentReferenceDoc](ctx, m.references, bson.M{
+		"reference_id": referenceID,
+	})
+	if err != nil {
+		if isNotFoundError(err) {
+			return nil, ErrNotFound
+		}
+		return nil, wrapStoreError("get attachment reference", err)
+	}
+	return docToAttachmentReference(doc), nil
+}
+
+// RevokeReferenceAccess performs the transition with one conditional
+// find-and-update, so two concurrent callers can never both revoke the same
+// reference and a destroyed reference is never rewritten.
+func (m *AttachmentMongo) RevokeReferenceAccess(
+	ctx context.Context,
+	referenceID, reason string,
+	nowMs int64,
+) (*AttachmentReference, error) {
+	if !ValidReferenceReason(reason) {
+		return nil, ErrReferenceStateInvalid
+	}
+	filter := bson.M{
+		"reference_id": referenceID,
+		"state":        AttachmentReferenceStateActive,
+	}
+	update := bson.M{"$set": bson.M{
+		"state":         AttachmentReferenceStateAccessRevoked,
+		"revoke_reason": reason,
+		"updated_at":    nowMs,
+	}}
+	doc, err := mongoutil.FindOneAndUpdate[*attachmentReferenceDoc](ctx, m.references, filter, update,
+		options.FindOneAndUpdate().SetReturnDocument(options.After))
+	if err == nil {
+		return docToAttachmentReference(doc), nil
+	}
+	if !isNotFoundError(err) {
+		return nil, wrapStoreError("revoke attachment reference access", err)
+	}
+	// Either the reference does not exist, or it is not active any more. The
+	// authoritative record decides, and an already revoked or destroyed
+	// reference is returned unchanged.
+	return m.GetReference(ctx, referenceID)
+}
+
+// DestroyReference advances the destroy version with one conditional
+// find-and-update. A reference that is already destroyed is not matched, so a
+// retry never advances the version a second time.
+func (m *AttachmentMongo) DestroyReference(
+	ctx context.Context,
+	referenceID string,
+	nowMs int64,
+) (*AttachmentReference, error) {
+	filter := bson.M{
+		"reference_id": referenceID,
+		"state":        bson.M{"$ne": AttachmentReferenceStateDestroyed},
+	}
+	update := bson.M{
+		"$set": bson.M{
+			"state":        AttachmentReferenceStateDestroyed,
+			"destroyed_at": nowMs,
+			"updated_at":   nowMs,
+		},
+		"$inc": bson.M{"destroy_version": 1},
+	}
+	doc, err := mongoutil.FindOneAndUpdate[*attachmentReferenceDoc](ctx, m.references, filter, update,
+		options.FindOneAndUpdate().SetReturnDocument(options.After))
+	if err == nil {
+		return docToAttachmentReference(doc), nil
+	}
+	if !isNotFoundError(err) {
+		return nil, wrapStoreError("destroy attachment reference", err)
+	}
+	return m.GetReference(ctx, referenceID)
+}
+
+// MigrateReferenceIdentity backfills the identifiers of the rows that predate
+// them. Every write is conditional on the identifier still being absent, so a
+// concurrent run and live traffic can never produce a second identifier.
+func (m *AttachmentMongo) MigrateReferenceIdentity(ctx context.Context, limit int) (int, int, error) {
+	objects, references := 0, 0
+
+	missingAttachmentID := []bson.M{
+		{"attachment_id": bson.M{"$exists": false}},
+		{"attachment_id": ""},
+	}
+	objectOpt := options.Find()
+	if limit > 0 {
+		objectOpt.SetLimit(int64(limit))
+	}
+	objectDocs, err := mongoutil.Find[*attachmentObjectDoc](ctx, m.objects,
+		bson.M{"$or": missingAttachmentID}, objectOpt)
+	if err != nil {
+		return objects, references, wrapStoreError("list unmigrated attachment objects", err)
+	}
+	for _, doc := range objectDocs {
+		id, err := newAttachmentID()
+		if err != nil {
+			return objects, references, err
+		}
+		res, err := mongoutil.UpdateOneResult(ctx, m.objects, bson.M{
+			"object_id": doc.ObjectID,
+			"$or":       missingAttachmentID,
+		}, bson.M{"$set": bson.M{"attachment_id": id}})
+		if err != nil {
+			return objects, references, wrapStoreError("migrate attachment object", err)
+		}
+		if res != nil && res.ModifiedCount > 0 {
+			objects++
+		}
+	}
+
+	missingReferenceID := []bson.M{
+		{"reference_id": bson.M{"$exists": false}},
+		{"reference_id": ""},
+	}
+	refOpt := options.Find()
+	if limit > 0 {
+		refOpt.SetLimit(int64(limit))
+	}
+	refDocs, err := mongoutil.Find[*attachmentReferenceDoc](ctx, m.references,
+		bson.M{"$or": missingReferenceID}, refOpt)
+	if err != nil {
+		return objects, references, wrapStoreError("list unmigrated attachment references", err)
+	}
+	for _, doc := range refDocs {
+		o, err := m.GetObject(ctx, doc.ObjectID)
+		if err != nil {
+			return objects, references, err
+		}
+		if o.AttachmentID == "" {
+			// The object pass has to complete first. The migration is
+			// idempotent, so the caller runs it again.
+			return objects, references, ErrMigrationObjectNotMigrated
+		}
+		id, err := newReferenceID()
+		if err != nil {
+			return objects, references, err
+		}
+		res, err := mongoutil.UpdateOneResult(ctx, m.references, bson.M{
+			"object_id":       doc.ObjectID,
+			"kind":            doc.Kind,
+			"conversation_id": doc.ConversationID,
+			"seq":             doc.Seq,
+			"user_id":         doc.UserID,
+			"holder_id":       doc.HolderID,
+			"$or":             missingReferenceID,
+		}, bson.M{"$set": bson.M{
+			"reference_id":  id,
+			"attachment_id": o.AttachmentID,
+		}})
+		if err != nil {
+			if isDuplicateKeyError(err) {
+				return objects, references, ErrIdentifierCollision
+			}
+			return objects, references, wrapStoreError("migrate attachment reference", err)
+		}
+		if res != nil && res.ModifiedCount > 0 {
+			references++
+		}
+	}
+	return objects, references, nil
 }
 
 func (m *AttachmentMongo) RemoveReference(ctx context.Context, r *AttachmentReference) error {
@@ -840,6 +1139,13 @@ func (m *AttachmentMongo) AppendLifecycleEvent(ctx context.Context, e *Attachmen
 		LifecycleVersion: next.LifecycleVersion,
 		ConversationID:   next.ConversationID,
 		Seq:              next.Seq,
+		ReferenceID:      next.ReferenceID,
+		AttachmentID:     next.AttachmentID,
+		ClientMsgID:      next.ClientMsgID,
+		StorageExpiresAt: next.StorageExpiresAt,
+		DestroyVersion:   next.DestroyVersion,
+		Reason:           next.Reason,
+		RequestID:        next.RequestID,
 	}
 	if err := mongoutil.InsertOne(ctx, m.events, doc); err != nil {
 		return nil, wrapStoreError("append attachment lifecycle event", err)

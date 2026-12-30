@@ -986,7 +986,7 @@ func TestAnAuthorizedCallerGetsAShortLivedCredential(t *testing.T) {
 	srv.config.Authorizer = auth
 	ctx := ctxAs(testUser)
 	seedObject(t, store, testObject, e2eestore.AttachmentStateBound, 1000+60000)
-	if err := store.AddReference(ctx, &e2eestore.AttachmentReference{
+	if _, err := store.AddReference(ctx, &e2eestore.AttachmentReference{
 		ObjectID:       testObject,
 		Kind:           e2eestore.AttachmentReferenceMessage,
 		ConversationID: "conversation-1",

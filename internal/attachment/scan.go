@@ -317,7 +317,11 @@ func (s *Scanner) ScanOrphans(ctx context.Context, limit int, minIdleMs int64) (
 				s.fail(ctx, &report, "reading references", o.ObjectID, err)
 				continue
 			}
-			if len(refs) > 0 {
+			// Only a reference that still holds the object keeps an upload
+			// alive. A revoked, destroyed or expired reference is a record of
+			// what happened and must not keep an object that nothing points at
+			// any more.
+			if holdsObject(refs, now) {
 				report.Skipped++
 				continue
 			}
@@ -545,11 +549,27 @@ func (s *Scanner) destructionTarget(ctx context.Context, objectID string) (strin
 			"objectID", objectID)
 		return "", 0
 	}
+	now := s.now()
 	for _, ref := range refs {
 		if ref.Kind == e2eestore.AttachmentReferenceDerived {
+			continue
+		}
+		// A reference that no longer holds the object is not the message a
+		// destruction event is routed to.
+		if !ref.BlocksReclaim(now) {
 			continue
 		}
 		return ref.ConversationID, ref.Seq
 	}
 	return "", 0
+}
+
+// holdsObject reports whether any reference still holds the object.
+func holdsObject(refs []*e2eestore.AttachmentReference, nowMs int64) bool {
+	for _, ref := range refs {
+		if ref.BlocksReclaim(nowMs) {
+			return true
+		}
+	}
+	return false
 }

@@ -39,6 +39,24 @@ var (
 	ErrDeadLetter = errors.New("attachment: delete task is dead-lettered")
 	// ErrTaskNotFound is returned when the task does not exist.
 	ErrTaskNotFound = errors.New("attachment: delete task not found")
+	// ErrReferenceNotFound is returned when a reference identifier names no
+	// stored reference. A row written before reference identifiers existed
+	// cannot be addressed this way and has to be migrated first.
+	ErrReferenceNotFound = errors.New("attachment: reference not found")
+	// ErrReclaimBlockedByReferences means a valid reference appeared after the
+	// review that planned the physical deletion. ADR 0014 section 4.8 requires
+	// the authoritative reference set to be read again immediately before
+	// anything is deleted, so the deletion is refused and the task stays due.
+	ErrReclaimBlockedByReferences = errors.New("attachment: a valid reference appeared after the review; the physical deletion is refused")
+	// ErrReferenceEventIncomplete means a reference cannot produce an event
+	// that satisfies the event contract, because it carries no client message
+	// identifier or no conversation. Nothing is written: a caller must never
+	// receive a success that implies an event was published.
+	ErrReferenceEventIncomplete = errors.New("attachment: the reference cannot produce a contract conforming event")
+	// ErrEventValueOutOfRange means a value the event contract types as
+	// unsigned is negative in the server record. It is refused instead of being
+	// wrapped into a huge unsigned value.
+	ErrEventValueOutOfRange = errors.New("attachment: an event value is out of range")
 )
 
 const (
@@ -159,6 +177,244 @@ func (m *Manager) publish(
 		ConversationID: conversationID,
 		Seq:            seq,
 	})
+}
+
+// publishEvent appends one prepared event. The version comes from the single
+// monotonic sequence of the store.
+func (m *Manager) publishEvent(
+	ctx context.Context,
+	e *e2eestore.AttachmentLifecycleEvent,
+) (*e2eestore.AttachmentLifecycleEvent, error) {
+	if e == nil {
+		return nil, ErrReferenceEventIncomplete
+	}
+	e.OccurredAt = m.now()
+	return m.store.AppendLifecycleEvent(ctx, e)
+}
+
+// unsignedEventValue converts a server record value into the unsigned type the
+// event contract uses. A negative value is refused instead of being wrapped
+// into a huge unsigned number, and a platform binding must never pass the
+// result through a floating point value.
+func unsignedEventValue(v int64) (uint64, error) {
+	if v < 0 {
+		return 0, ErrEventValueOutOfRange
+	}
+	return uint64(v), nil
+}
+
+// requireReferenceEventFields refuses a reference that cannot produce a
+// contract conforming reference level event.
+//
+// The contract types referenceID, conversationID and clientMsgID of
+// attachment.bound.v1, attachment.access_revoked.v1 and
+// attachment.destroyed.v1 as required non-empty strings, and attachmentID as a
+// required field of attachment.bound.v1. A reference that cannot satisfy them
+// must never produce an event that looks as if it did.
+func requireReferenceEventFields(ref *e2eestore.AttachmentReference, needAttachmentID bool) error {
+	if ref == nil || ref.ReferenceID == "" || ref.ConversationID == "" || ref.ClientMsgID == "" {
+		return ErrReferenceEventIncomplete
+	}
+	if needAttachmentID && ref.AttachmentID == "" {
+		return ErrReferenceEventIncomplete
+	}
+	return nil
+}
+
+// BindReference creates one message reference and publishes the contract event
+// attachment.bound.v1 for it.
+//
+// The store generates the reference identifier and copies the attachment
+// identifier from the object record, so a caller supplies neither. A reference
+// identifier is not a credential: nothing here authorizes a download.
+//
+// The call is idempotent. A retried submission returns the reference that
+// already exists and never creates a second one, and a reference that was
+// revoked or destroyed is never revived. A retry may append a second bound
+// event with the same reference level content, so a device must key by
+// referenceID and must never read a repeated bound event as a second
+// reference.
+func (m *Manager) BindReference(
+	ctx context.Context,
+	r *e2eestore.AttachmentReference,
+) (*e2eestore.AttachmentReference, error) {
+	if r == nil || r.Kind == e2eestore.AttachmentReferenceDerived {
+		// A derived link is a link between two objects, not a message
+		// reference: it has no conversation and no client message identifier,
+		// and it must never produce a client facing reference event.
+		return nil, ErrReferenceEventIncomplete
+	}
+	if r.ConversationID == "" || r.ClientMsgID == "" {
+		return nil, ErrReferenceEventIncomplete
+	}
+	stored, err := m.store.AddReference(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	// The authoritative record decides. A reference that is not active any
+	// more must not produce a bound event.
+	if stored.State != e2eestore.AttachmentReferenceStateActive {
+		return stored, nil
+	}
+	if err := requireReferenceEventFields(stored, true); err != nil {
+		return nil, err
+	}
+	if _, err := m.machine.Transition(ctx, stored.ObjectID, e2eestore.AttachmentStateBound); err != nil {
+		return nil, err
+	}
+	object, err := m.store.GetObject(ctx, stored.ObjectID)
+	if err != nil {
+		return nil, err
+	}
+	event := &e2eestore.AttachmentLifecycleEvent{
+		ObjectID:       stored.ObjectID,
+		Kind:           int32(pbattachment.AttachmentLifecycleEventKind_ATTACHMENT_LIFECYCLE_EVENT_KIND_BOUND),
+		ConversationID: stored.ConversationID,
+		Seq:            stored.Seq,
+		ReferenceID:    stored.ReferenceID,
+		AttachmentID:   stored.AttachmentID,
+		ClientMsgID:    stored.ClientMsgID,
+	}
+	// The contract types storageExpiresAt of a bound event as optional: it is
+	// absent when the storage lifetime never ends.
+	if object.StorageExpiresAt > 0 {
+		v, err := unsignedEventValue(object.StorageExpiresAt)
+		if err != nil {
+			return nil, err
+		}
+		event.StorageExpiresAt = v
+	}
+	if _, err := m.publishEvent(ctx, event); err != nil {
+		return nil, err
+	}
+	return stored, nil
+}
+
+// RevokeReferenceAccess revokes access to ONE reference and publishes the
+// contract event attachment.access_revoked.v1 for it.
+//
+// It says nothing about the other references of the same object and nothing
+// about whether the object still exists, and it must never be reported in
+// place of an all-device destruction.
+//
+// Nothing is written for a reference that is not active any more: the call
+// returns the authoritative record and publishes no event, so a destroyed
+// reference is never rewritten and a retry publishes no second revocation
+// beyond the at-least-once delivery a repeated identical event implies.
+func (m *Manager) RevokeReferenceAccess(
+	ctx context.Context,
+	referenceID, reason string,
+) (*e2eestore.AttachmentReference, error) {
+	if !e2eestore.ValidReferenceReason(reason) {
+		return nil, e2eestore.ErrReferenceStateInvalid
+	}
+	current, err := m.store.GetReference(ctx, referenceID)
+	if err != nil {
+		if errors.Is(err, e2eestore.ErrNotFound) {
+			return nil, ErrReferenceNotFound
+		}
+		return nil, err
+	}
+	// The event is validated before anything is written, so a reference that
+	// cannot produce a conforming event is never half changed.
+	if err := requireReferenceEventFields(current, false); err != nil {
+		return nil, err
+	}
+	updated, err := m.store.RevokeReferenceAccess(ctx, referenceID, reason, m.now())
+	if err != nil {
+		if errors.Is(err, e2eestore.ErrNotFound) {
+			return nil, ErrReferenceNotFound
+		}
+		return nil, err
+	}
+	if updated.State != e2eestore.AttachmentReferenceStateAccessRevoked {
+		return updated, nil
+	}
+	// The event belongs to the call that revoked access. A reference that was
+	// already revoked publishes nothing, so a retry does not repeat the
+	// revocation. Two callers that race may both observe the revocation and
+	// both publish an identical event; a device keys by referenceID, so a
+	// repeated identical event changes nothing.
+	if current.State == e2eestore.AttachmentReferenceStateAccessRevoked {
+		return updated, nil
+	}
+	if _, err := m.publishEvent(ctx, &e2eestore.AttachmentLifecycleEvent{
+		ObjectID:       updated.ObjectID,
+		Kind:           int32(pbattachment.AttachmentLifecycleEventKind_ATTACHMENT_LIFECYCLE_EVENT_KIND_ACCESS_REVOKED),
+		ConversationID: updated.ConversationID,
+		Seq:            updated.Seq,
+		ReferenceID:    updated.ReferenceID,
+		AttachmentID:   updated.AttachmentID,
+		ClientMsgID:    updated.ClientMsgID,
+		Reason:         reason,
+	}); err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+// DestroyReference destroys ONE reference and publishes the contract event
+// attachment.destroyed.v1 for it.
+//
+// It says nothing about the physical object: another reference may still hold
+// it, and the object may only be reclaimed once the last valid reference is
+// gone. It must never be read as an instruction to destroy a client controlled
+// copy: that instruction is the object level destruction.
+//
+// The destroy version advances exactly once per destruction, because the store
+// refuses to advance it for a reference that is already destroyed. A device
+// must apply a higher version and must never apply an older one over a newer
+// one.
+func (m *Manager) DestroyReference(
+	ctx context.Context,
+	referenceID string,
+) (*e2eestore.AttachmentReference, error) {
+	current, err := m.store.GetReference(ctx, referenceID)
+	if err != nil {
+		if errors.Is(err, e2eestore.ErrNotFound) {
+			return nil, ErrReferenceNotFound
+		}
+		return nil, err
+	}
+	if err := requireReferenceEventFields(current, false); err != nil {
+		return nil, err
+	}
+	updated, err := m.store.DestroyReference(ctx, referenceID, m.now())
+	if err != nil {
+		if errors.Is(err, e2eestore.ErrNotFound) {
+			return nil, ErrReferenceNotFound
+		}
+		return nil, err
+	}
+	if updated.State != e2eestore.AttachmentReferenceStateDestroyed {
+		return updated, nil
+	}
+	// The event belongs to the call that advanced the destroy version. A
+	// reference that was already destroyed keeps its version, so a retry
+	// publishes nothing and a device is never told to apply a destruction it
+	// already applied. Two callers that race may both observe the advance and
+	// both publish an identical event; a device keys by referenceID and by
+	// destroyVersion, so a repeated identical event changes nothing.
+	if updated.DestroyVersion <= current.DestroyVersion {
+		return updated, nil
+	}
+	version, err := unsignedEventValue(updated.DestroyVersion)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := m.publishEvent(ctx, &e2eestore.AttachmentLifecycleEvent{
+		ObjectID:       updated.ObjectID,
+		Kind:           int32(pbattachment.AttachmentLifecycleEventKind_ATTACHMENT_LIFECYCLE_EVENT_KIND_REFERENCE_DESTROYED),
+		ConversationID: updated.ConversationID,
+		Seq:            updated.Seq,
+		ReferenceID:    updated.ReferenceID,
+		AttachmentID:   updated.AttachmentID,
+		ClientMsgID:    updated.ClientMsgID,
+		DestroyVersion: version,
+	}); err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
 
 // MarkBound records that an object is now referenced by a message.
@@ -350,6 +606,41 @@ func (m *Manager) getTask(ctx context.Context, taskID string) (*e2eestore.Attach
 	return task, nil
 }
 
+// recheckReferences reads the AUTHORITATIVE reference set again, immediately
+// before a physical deletion.
+//
+// ADR 0014 section 4.8 requires it. The review that planned the task read the
+// references at planning time, and a reference can still be created next to the
+// transition that revoked access, because the state check and the insert of
+// AddReference are two operations and the store promises no atomicity across
+// collections. A counter is never consulted here.
+//
+// A server storage expiry is the one origin that does not wait for references:
+// an object whose storage lifetime ended must not become downloadable again,
+// and the message keeps a placeholder while the remote copy is reclaimed. Every
+// other origin is refused while a valid reference exists, and an unknown origin
+// is never guessed: it is refused whenever a valid reference exists.
+func (m *Manager) recheckReferences(ctx context.Context, objectID string) error {
+	o, err := m.store.GetObject(ctx, objectID)
+	if err != nil {
+		return err
+	}
+	if o.ReclaimOrigin == e2eestore.AttachmentReclaimOriginStorageExpiry {
+		return nil
+	}
+	refs, err := m.store.ListReferences(ctx, objectID)
+	if err != nil {
+		return err
+	}
+	now := m.now()
+	for _, ref := range refs {
+		if ref.BlocksReclaim(now) {
+			return fmt.Errorf("%w: %s", ErrReclaimBlockedByReferences, objectID)
+		}
+	}
+	return nil
+}
+
 // ListDueTasks returns the persisted tasks that may run now. It is what makes
 // recovery after a restart possible: no task lives in memory.
 func (m *Manager) ListDueTasks(ctx context.Context, limit int) ([]*e2eestore.AttachmentDeleteTask, error) {
@@ -371,6 +662,12 @@ func (m *Manager) BeginTask(ctx context.Context, taskID string) (*e2eestore.Atta
 	}
 	if task.State == e2eestore.AttachmentDeleteStateDone || task.State == e2eestore.AttachmentDeleteStateRunning {
 		return task, nil
+	}
+	// The authoritative reference set is read again immediately before the
+	// physical deletion, because the review that planned this task read it at
+	// planning time (ADR 0014 section 4.8).
+	if err := m.recheckReferences(ctx, task.ObjectID); err != nil {
+		return nil, err
 	}
 	if _, err := m.machine.Transition(ctx, task.ObjectID, e2eestore.AttachmentStateDeleting); err != nil {
 		return nil, err
