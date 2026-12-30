@@ -76,6 +76,22 @@ func (s AttachmentState) AcceptsReferences() bool {
 	}
 }
 
+// AttachmentRetentionOrigin records WHY a deletion was blocked by a retention
+// policy or by an object lock.
+//
+// The reason has to survive a restart: the client projection of
+// RETENTION_BLOCKED depends on it (docs/protocol/attachment-lifecycle.md
+// section 5). A blocked storage expiry projects to EXPIRED, while a blocked
+// destruction request projects to PENDING_DELETION. An unknown origin must
+// never be read as "the remote copy may still be downloaded".
+type AttachmentRetentionOrigin int32
+
+const (
+	AttachmentRetentionOriginUnspecified    AttachmentRetentionOrigin = 0
+	AttachmentRetentionOriginStorageExpiry  AttachmentRetentionOrigin = 1
+	AttachmentRetentionOriginDestroyRequest AttachmentRetentionOrigin = 2
+)
+
 // AttachmentObject is one encrypted attachment object in object storage.
 //
 // It records what the server needs in order to authorize a download and to
@@ -112,6 +128,10 @@ type AttachmentObject struct {
 	DerivedFromObjectID string
 
 	State AttachmentState
+	// RetentionOrigin is only meaningful in RETENTION_BLOCKED. It is part of
+	// the mutable set, so the reason a deletion was blocked is still known
+	// after a restart.
+	RetentionOrigin AttachmentRetentionOrigin
 	// StorageExpiresAt is the end of the SERVER STORAGE lifetime. After it the
 	// remote object is reclaimed and no new download is granted, while the chat
 	// message and an already downloaded local copy stay.
@@ -306,7 +326,8 @@ type AttachmentStore interface {
 	// strictly greater than the stored one, so a stale snapshot restored from a
 	// backup can never roll an object back into a downloadable state. Whether a
 	// particular state transition is legal is decided by the lifecycle manager,
-	// not by the store.
+	// not by the store. The retention origin is part of the mutable set, so a
+	// blocked deletion keeps its reason across a restart.
 	UpdateObjectState(ctx context.Context, o *AttachmentObject) error
 
 	// ListObjectsByState returns objects in one state, oldest first.

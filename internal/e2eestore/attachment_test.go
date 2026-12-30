@@ -36,7 +36,8 @@ var reviewedAttachmentFields = map[string][]string{
 		"Provider", "Bucket", "ObjectKey", "VersionID",
 		"ContainerVersion", "CiphertextLength", "ChunkSize", "Role",
 		"DerivedFromObjectID",
-		"State", "StorageExpiresAt", "AttachmentDestroyAt", "UnreferencedExpiresAt",
+		"State", "RetentionOrigin",
+		"StorageExpiresAt", "AttachmentDestroyAt", "UnreferencedExpiresAt",
 		"LifecycleVersion", "CreatedAt", "UpdatedAt",
 	},
 	"AttachmentUploadSession": {
