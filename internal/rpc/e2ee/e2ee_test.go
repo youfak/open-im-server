@@ -2,6 +2,7 @@ package e2ee
 
 import (
 	"context"
+	"encoding/base64"
 	"net"
 	"testing"
 	"time"
@@ -13,10 +14,16 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
+	"github.com/openimsdk/open-im-server/v3/internal/e2eestore"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
 	pbcapability "github.com/openimsdk/protocol/capability"
+	pbdevice "github.com/openimsdk/protocol/device"
 	pbe2ee "github.com/openimsdk/protocol/e2ee"
 )
+
+// testDirectorySeed is a valid 32 byte Ed25519 seed for the independent server
+// directory signing key. It exists only so the startup guards can be exercised.
+var testDirectorySeed = base64.StdEncoding.EncodeToString(make([]byte, 32))
 
 const bufSize = 1024 * 1024
 
@@ -29,7 +36,7 @@ func newTestServer(t *testing.T, cfg *config.E2EE) (*grpc.ClientConn, func()) {
 
 	lis := bufconn.Listen(bufSize)
 	server := grpc.NewServer()
-	if err := Start(context.Background(), &Config{RpcConfig: *cfg}, nil, server); err != nil {
+	if err := Start(context.Background(), testServerConfig(cfg), nil, server); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 
@@ -58,14 +65,27 @@ func newTestServer(t *testing.T, cfg *config.E2EE) (*grpc.ClientConn, func()) {
 	return conn, cleanup
 }
 
+// testServerConfig wires the deployment inputs Start needs: the tenant the
+// signatures are bound to and an in-memory device store.
+func testServerConfig(cfg *config.E2EE) *Config {
+	return &Config{
+		RpcConfig: *cfg,
+		Share:     config.Share{TenantID: "tenant-1"},
+		Store:     e2eestore.NewMemory(),
+	}
+}
+
 func testConfig() *config.E2EE {
 	return &config.E2EE{
-		Enabled:                true,
-		UserVisible:            true,
-		SecurityEnforced:       true,
-		MinSecureVersion:       "1",
-		SupportedCipherSuites:  []string{"mls-1.0", "signal-v4"},
-		MaxEnvelopeBytes:       1048576,
+		Enabled:                 true,
+		UserVisible:             true,
+		SecurityEnforced:        true,
+		MinSecureVersion:        "1",
+		SupportedCipherSuites:   []string{"mls-1.0", "signal-v4"},
+		MaxEnvelopeBytes:        1048576,
+		DirectorySigningKeySeed: testDirectorySeed,
+		DirectorySigningKeyID:   "dir-test",
+		ChallengeTTLMs:          60000,
 	}
 }
 
@@ -178,33 +198,57 @@ func TestUnimplementedNeverReportsSuccess(t *testing.T) {
 	}
 }
 
-// TestDeviceServiceIsNotRegistered documents the deliberate boundary: the
-// device surface belongs to T2.3, so the service must be absent rather than
-// present and empty.
-func TestDeviceServiceIsNotRegistered(t *testing.T) {
+// TestDeviceServiceIsRegisteredOnlyWhenEnabled pins the boundary: a deployment
+// that offers E2EE exposes the device surface, and one that does not must not
+// expose RPCs that would create trust records it cannot honour.
+func TestDeviceServiceIsRegisteredOnlyWhenEnabled(t *testing.T) {
+	enabledConn, cleanupEnabled := newTestServer(t, testConfig())
+	defer cleanupEnabled()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := grpc_health_v1.NewHealthClient(enabledConn).Check(ctx, &grpc_health_v1.HealthCheckRequest{}); err != nil {
+		t.Fatalf("connection is not live: %v", err)
+	}
+
+	// A real proto message is required here: an arbitrary Go value would fail
+	// in the codec before gRPC ever looks at the service name.
+	req := &pbdevice.ListDevicesReq{}
+	resp := &pbdevice.ListDevicesResp{}
+	err := enabledConn.Invoke(ctx, "/openim.device.DeviceService/ListDevices", req, resp)
+	if status.Code(err) == codes.Unimplemented {
+		t.Fatal("an enabled deployment must register DeviceService")
+	}
+
+	disabled := &config.E2EE{}
+	disabledConn, cleanupDisabled := newTestServer(t, disabled)
+	defer cleanupDisabled()
+
+	err = disabledConn.Invoke(ctx, "/openim.device.DeviceService/ListDevices", req, resp)
+	if err == nil {
+		t.Fatal("a disabled deployment must not register DeviceService")
+	}
+	if status.Code(err) != codes.Unimplemented {
+		t.Fatalf("code = %v, want Unimplemented for an unregistered service (err: %v)", status.Code(err), err)
+	}
+}
+
+// TestDeviceServiceRefusesAnUnauthenticatedCaller pins that the account always
+// comes from the authenticated context, never from a request field.
+func TestDeviceServiceRefusesAnUnauthenticatedCaller(t *testing.T) {
 	conn, cleanup := newTestServer(t, testConfig())
 	defer cleanup()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// The health service is the cheapest way to confirm the connection is live
-	// before asserting that another service is missing.
-	if _, err := grpc_health_v1.NewHealthClient(conn).Check(ctx, &grpc_health_v1.HealthCheckRequest{}); err != nil {
-		t.Fatalf("connection is not live: %v", err)
-	}
-
-	// A real proto message is required here: an arbitrary Go value would fail
-	// in the codec before gRPC ever looks at the service name, and the test
-	// would then assert on the wrong failure.
-	req := &pbcapability.GetMinimumSecureVersionReq{}
-	resp := &pbcapability.GetMinimumSecureVersionResp{}
-	err := conn.Invoke(ctx, "/openim.device.DeviceService/ListDevices", req, resp)
+	_, err := pbdevice.NewDeviceServiceClient(conn).ListDevices(ctx, &pbdevice.ListDevicesReq{UserID: "user-1"})
 	if err == nil {
-		t.Fatal("DeviceService must not be registered in T1.7")
+		t.Fatal("a caller without an authenticated account must be refused")
 	}
-	if status.Code(err) != codes.Unimplemented {
-		t.Fatalf("code = %v, want Unimplemented for an unregistered service (err: %v)", status.Code(err), err)
+	if status.Code(err) == codes.Unimplemented {
+		t.Fatalf("the handler must answer with a permission error, got %v", err)
 	}
 }
 
@@ -220,6 +264,7 @@ func TestStartRefusesInsecureConfiguration(t *testing.T) {
 		{"empty minSecureVersion", func(c *config.E2EE) { c.MinSecureVersion = "" }},
 		{"no cipher suites", func(c *config.E2EE) { c.SupportedCipherSuites = nil }},
 		{"non-positive envelope limit", func(c *config.E2EE) { c.MaxEnvelopeBytes = 0 }},
+		{"unusable directory signing key", func(c *config.E2EE) { c.DirectorySigningKeySeed = "not-a-seed" }},
 	}
 
 	for _, tc := range cases {
@@ -228,12 +273,29 @@ func TestStartRefusesInsecureConfiguration(t *testing.T) {
 			tc.mutate(cfg)
 
 			server := grpc.NewServer()
-			err := Start(context.Background(), &Config{RpcConfig: *cfg}, nil, server)
+			err := Start(context.Background(), testServerConfig(cfg), nil, server)
 			server.Stop()
 			if err == nil {
 				t.Fatal("Start must refuse an enabled but insecure configuration")
 			}
 		})
+	}
+}
+
+// TestStartRefusesAnUnnamedTenant pins that an enabled deployment must name
+// itself: device trust signatures are bound to the tenant, so a deployment
+// that cannot name itself could neither verify nor issue them safely.
+func TestStartRefusesAnUnnamedTenant(t *testing.T) {
+	cfg := testConfig()
+	server := grpc.NewServer()
+	err := Start(context.Background(), &Config{
+		RpcConfig: *cfg,
+		Share:     config.Share{},
+		Store:     e2eestore.NewMemory(),
+	}, nil, server)
+	server.Stop()
+	if err == nil {
+		t.Fatal("an enabled deployment without a tenant must refuse to start")
 	}
 }
 

@@ -329,6 +329,31 @@ type E2EE struct {
 	SupportedCipherSuites []string `yaml:"supportedCipherSuites"`
 	// Hard limit on an envelope, enforced before any parsing.
 	MaxEnvelopeBytes int `yaml:"maxEnvelopeBytes"`
+
+	// DirectorySigningKeySeed is the base64 encoded Ed25519 seed of the
+	// independent server directory signing key.
+	//
+	// It must never be a user device key, the JWT secret or a TLS key. A
+	// deployment that offers E2EE without it must refuse to start, because it
+	// could not sign a directory checkpoint and a client could not detect a
+	// rolled-back directory.
+	DirectorySigningKeySeed string `yaml:"directorySigningKeySeed"`
+	// DirectorySigningKeyID identifies that key, so rotating it is visible
+	// instead of silent.
+	DirectorySigningKeyID string `yaml:"directorySigningKeyId"`
+
+	// Account device policy (AGENTS.md section 35).
+	//
+	// MaxDevices of 0 means no limit. A reached limit must be surfaced to the
+	// user, never resolved by silently evicting a trusted device.
+	MaxDevices int32 `yaml:"maxDevices"`
+	// IdleExpiryMs expires an idle credential. 0 disables idle expiry.
+	IdleExpiryMs int64 `yaml:"idleExpiryMs"`
+	// TemporaryGuestAllowed allows a temporary guest session, which never
+	// restores history and never authorizes another device.
+	TemporaryGuestAllowed bool `yaml:"temporaryGuestAllowed"`
+	// ChallengeTTLMs bounds the life of a single-use authorization challenge.
+	ChallengeTTLMs int64 `yaml:"challengeTTLMs"`
 }
 
 func (e *E2EE) GetConfigFileName() string {
@@ -466,8 +491,14 @@ type AfterConfig struct {
 }
 
 type Share struct {
-	Secret      string         `yaml:"secret"`
-	Queue       EngineSelector `yaml:"queue"`
+	Secret string         `yaml:"secret"`
+	Queue  EngineSelector `yaml:"queue"`
+	// TenantID identifies this deployment. Every device trust signature is bound
+	// to it, so a signature made against one deployment cannot be replayed
+	// against another (ADR 0004). It is shared configuration on purpose: the
+	// auth domain and the E2EE domain must agree on it, and two sources would
+	// drift.
+	TenantID    string `yaml:"tenantID"`
 	IMAdminUser struct {
 		UserIDs   []string `yaml:"userIDs"`
 		Nicknames []string `yaml:"nicknames"`

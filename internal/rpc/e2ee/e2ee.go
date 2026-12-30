@@ -27,17 +27,25 @@ package e2ee
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"time"
 
 	"google.golang.org/grpc"
 
+	"github.com/openimsdk/open-im-server/v3/internal/e2eesig"
+	"github.com/openimsdk/open-im-server/v3/internal/e2eestore"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
+	"github.com/openimsdk/open-im-server/v3/pkg/dbbuild"
 	"github.com/openimsdk/open-im-server/v3/version"
 	"github.com/openimsdk/tools/discovery"
 	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/log"
 
 	pbcapability "github.com/openimsdk/protocol/capability"
+	pbdevice "github.com/openimsdk/protocol/device"
 	pbe2ee "github.com/openimsdk/protocol/e2ee"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -48,6 +56,19 @@ type Config struct {
 	Discovery        config.Discovery
 	Share            config.Share
 	LocalCacheConfig config.LocalCache
+	MongoConfig      config.Mongo
+	RedisConfig      config.Redis
+
+	// Store is the device and directory persistence. A deployment leaves it nil
+	// and lets Start build the Mongo backed one; a test injects the in-memory
+	// implementation, which enforces the same rules.
+	Store e2eestore.Store
+	// TokenKicker invalidates the tokens of a revoked device. A deployment wires
+	// the auth client here; without it a revocation still removes the bindings,
+	// but an already established connection is not kicked.
+	TokenKicker TokenKicker
+	// Now returns Unix milliseconds. It exists so tests can pin time.
+	Now func() int64
 }
 
 // e2eeServer implements the E2EE service.
@@ -83,10 +104,11 @@ type capabilityServer struct {
 // The standard gRPC health service is registered as well, so a container or an
 // orchestrator can probe the process without speaking the E2EE protocol.
 //
-// DeviceService is intentionally NOT registered yet: its handlers belong to
-// T2.3, and a service that exists but cannot do anything is worse than one that
-// is absent, because a caller could mistake the difference for a deployment
-// problem rather than a missing feature.
+// DeviceService is registered only when the deployment offers E2EE. A
+// deployment that does not offer it must not expose device RPCs that would
+// create trust records it cannot honour. Its key package handlers stay on the
+// generated stub until T2.5: they must answer UNIMPLEMENTED rather than a
+// success that implies the operation happened.
 func Start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegistry, server grpc.ServiceRegistrar) error {
 	// A deployment that offers end-to-end encryption must state the lowest
 	// client version it still accepts. Without it, any client build would be
@@ -103,9 +125,58 @@ func Start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegist
 	if cfg.RpcConfig.Enabled && cfg.RpcConfig.MaxEnvelopeBytes <= 0 {
 		return errs.New("e2ee is enabled but maxEnvelopeBytes is not positive; refusing to start").Wrap()
 	}
+	// Device trust signatures are bound to the tenant, so a deployment that
+	// cannot name itself cannot verify or issue them safely.
+	if cfg.RpcConfig.Enabled && cfg.Share.TenantID == "" {
+		return errs.New("e2ee is enabled but tenantID is empty; refusing to start").Wrap()
+	}
 
 	pbe2ee.RegisterE2EEServiceServer(server, &e2eeServer{config: cfg})
 	pbcapability.RegisterCapabilityServiceServer(server, &capabilityServer{config: cfg})
+
+	deviceService := "not registered (deployment does not offer E2EE)"
+	if cfg.RpcConfig.Enabled {
+		seed, err := base64.StdEncoding.DecodeString(cfg.RpcConfig.DirectorySigningKeySeed)
+		if err != nil || len(seed) != ed25519.SeedSize {
+			// Without the independent directory signing key the deployment
+			// could not sign a checkpoint, and a client could not detect a
+			// rolled-back directory. Coming up without it would be a silent
+			// downgrade of the directory guarantee.
+			return errs.New("e2ee is enabled but directorySigningKeySeed is not a base64 encoded 32 byte Ed25519 seed; refusing to start").Wrap()
+		}
+		dirKey := ed25519.NewKeyFromSeed(seed)
+		keyID := cfg.RpcConfig.DirectorySigningKeyID
+		if keyID == "" {
+			// A derived identifier still changes when the key changes, so a
+			// rotation stays visible instead of silent.
+			sum := sha256.Sum256(dirKey.Public().(ed25519.PublicKey))
+			keyID = "dir-" + hex.EncodeToString(sum[:8])
+		}
+
+		store := cfg.Store
+		if store == nil {
+			dbb := dbbuild.NewBuilder(&cfg.MongoConfig, &cfg.RedisConfig)
+			mgocli, err := dbb.Mongo(ctx)
+			if err != nil {
+				return err
+			}
+			mongoStore, err := e2eestore.NewMongo(mgocli.GetDB())
+			if err != nil {
+				return err
+			}
+			store = mongoStore
+		}
+
+		pbdevice.RegisterDeviceServiceServer(server, &deviceServer{
+			config:   cfg,
+			store:    store,
+			now:      cfg.Now,
+			kick:     cfg.TokenKicker,
+			dirKey:   dirKey,
+			dirKeyID: keyID,
+		})
+		deviceService = "registered"
+	}
 
 	healthServer := health.NewServer()
 	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
@@ -116,7 +187,8 @@ func Start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegist
 		"userVisible", cfg.RpcConfig.UserVisible,
 		"securityEnforced", cfg.RpcConfig.SecurityEnforced,
 		"minSecureVersion", cfg.RpcConfig.MinSecureVersion,
-		"deviceService", "not registered (T2.3)",
+		"signatureInputVersion", e2eesig.SignatureInputVersion,
+		"deviceService", deviceService,
 	)
 	return nil
 }
@@ -137,6 +209,10 @@ func (s *e2eeServer) GetStatus(ctx context.Context, req *pbe2ee.GetStatusReq) (*
 		SupportedCipherSuites: s.config.RpcConfig.SupportedCipherSuites,
 		ServerTime:            time.Now().UnixMilli(),
 		ProtocolVersion:       protocolVersion,
+		// A client must learn the tenant and the signature input version
+		// before it can produce a device trust signature the server accepts.
+		TenantID:              s.config.Share.TenantID,
+		SignatureInputVersion: e2eesig.SignatureInputVersion,
 	}, nil
 }
 

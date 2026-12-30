@@ -17,7 +17,9 @@ package auth
 import (
 	"context"
 	"errors"
+	"time"
 
+	"github.com/openimsdk/open-im-server/v3/internal/e2eestore"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/convert"
 	"github.com/openimsdk/open-im-server/v3/pkg/dbbuild"
 	"github.com/openimsdk/open-im-server/v3/pkg/localcache"
@@ -53,6 +55,10 @@ type authServer struct {
 	config         *Config
 	userClient     *rpcli.UserClient
 	adminUserIDs   []string
+	// deviceStore backs device bound tokens. When it is nil, a request that
+	// asks for a device bound token is refused; it is never silently issued an
+	// unbound token instead.
+	deviceStore e2eestore.Store
 }
 
 type Config struct {
@@ -69,6 +75,17 @@ func Start(ctx context.Context, config *Config, client discovery.SvcDiscoveryReg
 	rdb, err := dbb.Redis(ctx)
 	if err != nil {
 		return err
+	}
+	// A device store that cannot be built must not take the whole auth domain
+	// down, but it must also never be papered over: a caller that asks for a
+	// device bound token is refused while it is missing.
+	var deviceStore e2eestore.Store
+	if mgocli, merr := dbb.Mongo(ctx); merr != nil {
+		log.ZError(ctx, "device store unavailable; device binding is refused", merr)
+	} else if ds, derr := e2eestore.NewMongo(mgocli.GetDB()); derr != nil {
+		log.ZError(ctx, "device store unavailable; device binding is refused", derr)
+	} else {
+		deviceStore = ds
 	}
 	token := redis2.NewTokenCacheModel(rdb, &config.LocalCacheConfig, config.RpcConfig.TokenPolicy.Expire)
 	userConn, err := client.GetConn(ctx, config.Discovery.RpcService.User)
@@ -95,6 +112,7 @@ func Start(ctx context.Context, config *Config, client discovery.SvcDiscoveryReg
 		config:         config,
 		userClient:     rpcli.NewUserClient(userConn),
 		adminUserIDs:   config.Share.IMAdminUser.UserIDs,
+		deviceStore:    deviceStore,
 	})
 	return nil
 }
@@ -147,9 +165,38 @@ func (s *authServer) GetUserToken(ctx context.Context, req *pbauth.GetUserTokenR
 	if user.AppMangerLevel >= constant.AppNotificationAdmin {
 		return nil, errs.ErrArgs.WrapMsg("app account can`t get token")
 	}
+	// A device bound token is issued only when the caller proves it holds the
+	// private half of the device signing key of a device that may act. A
+	// missing or invalid proof is refused; it is never downgraded to an
+	// unbound token.
+	var boundDevice *e2eestore.Device
+	if req.DeviceID != "" {
+		boundDevice, err = s.verifyDeviceForToken(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	token, err := s.authDatabase.CreateToken(ctx, req.UserID, int(req.PlatformID))
 	if err != nil {
 		return nil, err
+	}
+
+	if boundDevice != nil {
+		claims, cerr := tokenverify.GetClaimFromToken(token, authverify.Secret(s.config.Share.Secret))
+		if cerr != nil {
+			return nil, cerr
+		}
+		if berr := s.deviceStore.BindToken(ctx, &e2eestore.TokenBinding{
+			UserID:     req.UserID,
+			PlatformID: req.PlatformID,
+			TokenID:    claims.ID,
+			Token:      token,
+			DeviceID:   boundDevice.DeviceID,
+			BoundAt:    time.Now().UnixMilli(),
+		}); berr != nil {
+			return nil, berr
+		}
 	}
 
 	resp.Token = token
@@ -217,6 +264,27 @@ func (s *authServer) ParseToken(ctx context.Context, req *pbauth.ParseTokenReq) 
 	resp.UserID = claims.UserID
 	resp.PlatformID = int32(claims.PlatformID)
 	resp.ExpireTimeSeconds = claims.ExpiresAt.Unix()
+
+	// A token that was issued to a device stays subject to that device: a
+	// revoked device must fail even while its token is unexpired.
+	if s.deviceStore != nil {
+		deviceID, derr := s.deviceStore.DeviceForToken(ctx, claims.UserID, int32(claims.PlatformID), claims.ID)
+		switch {
+		case derr == nil:
+			device, gerr := s.deviceStore.GetDevice(ctx, claims.UserID, deviceID)
+			if gerr != nil || device.TrustState.IsTerminal() {
+				return nil, errs.ErrNoPermission.WrapMsg("the device of this token is no longer allowed")
+			}
+			resp.DeviceID = deviceID
+			resp.DeviceBound = true
+		case errors.Is(derr, e2eestore.ErrNotFound):
+			// Not device bound: an old client, or a deployment that does not
+			// bind tokens. The response says so, and a client must refuse to
+			// enter an encrypted session on such a token.
+		default:
+			return nil, derr
+		}
+	}
 	return resp, nil
 }
 

@@ -1,0 +1,432 @@
+// Copyright © 2023 OpenIM. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package e2eestore
+
+import (
+	"context"
+	"sort"
+	"strconv"
+	"sync"
+)
+
+// Memory is an in-memory implementation of Store.
+//
+// It exists so the security rules of the interface can be exercised by tests
+// without a database, and it must enforce exactly the same rules as the Mongo
+// implementation. It is not a production store: nothing survives a restart,
+// and a single process cannot be a deployment.
+type Memory struct {
+	mu sync.Mutex
+
+	accounts   map[string]*AccountState
+	devices    map[string]*Device
+	trust      map[string][]*TrustRecord
+	challenges map[string]*Challenge
+	entries    map[string]*DirectoryEntry
+	bindings   map[string]*TokenBinding
+	logins     map[string][]*LoginRecord
+
+	sequence int64
+}
+
+// NewMemory returns an empty in-memory store.
+func NewMemory() *Memory {
+	return &Memory{
+		accounts:   make(map[string]*AccountState),
+		devices:    make(map[string]*Device),
+		trust:      make(map[string][]*TrustRecord),
+		challenges: make(map[string]*Challenge),
+		entries:    make(map[string]*DirectoryEntry),
+		bindings:   make(map[string]*TokenBinding),
+		logins:     make(map[string][]*LoginRecord),
+	}
+}
+
+// keySep separates the parts of a composite key. It is a NUL byte, which
+// cannot occur in a user ID, a device ID or a token ID.
+var keySep = string(rune(0))
+
+func deviceKey(userID, deviceID string) string { return userID + keySep + deviceID }
+
+func tokenKey(userID string, platformID int32, tokenID string) string {
+	return userID + keySep + strconv.Itoa(int(platformID)) + keySep + tokenID
+}
+
+func cloneDevice(d *Device) *Device {
+	if d == nil {
+		return nil
+	}
+	c := *d
+	c.IdentityPublicKey = append([]byte(nil), d.IdentityPublicKey...)
+	c.SigningPublicKey = append([]byte(nil), d.SigningPublicKey...)
+	c.MLSSignaturePublicKey = append([]byte(nil), d.MLSSignaturePublicKey...)
+	c.EvidenceSignature = append([]byte(nil), d.EvidenceSignature...)
+	return &c
+}
+
+func cloneTrust(r *TrustRecord) *TrustRecord {
+	if r == nil {
+		return nil
+	}
+	c := *r
+	c.EvidenceSignature = append([]byte(nil), r.EvidenceSignature...)
+	return &c
+}
+
+func cloneChallenge(c *Challenge) *Challenge {
+	if c == nil {
+		return nil
+	}
+	out := *c
+	out.RequestingIdentityPublicKey = append([]byte(nil), c.RequestingIdentityPublicKey...)
+	out.RequestingSigningPublicKey = append([]byte(nil), c.RequestingSigningPublicKey...)
+	out.RequestingMLSSignaturePublicKey = append([]byte(nil), c.RequestingMLSSignaturePublicKey...)
+	out.Nonce = append([]byte(nil), c.Nonce...)
+	return &out
+}
+
+func cloneEntry(e *DirectoryEntry) *DirectoryEntry {
+	if e == nil {
+		return nil
+	}
+	c := *e
+	c.IdentityPublicKey = append([]byte(nil), e.IdentityPublicKey...)
+	c.SignedPreKey = append([]byte(nil), e.SignedPreKey...)
+	c.Signature = append([]byte(nil), e.Signature...)
+	c.SigningPublicKey = append([]byte(nil), e.SigningPublicKey...)
+	c.MLSSignaturePublicKey = append([]byte(nil), e.MLSSignaturePublicKey...)
+	return &c
+}
+
+func cloneBinding(b *TokenBinding) *TokenBinding {
+	if b == nil {
+		return nil
+	}
+	c := *b
+	return &c
+}
+
+func cloneLogin(r *LoginRecord) *LoginRecord {
+	if r == nil {
+		return nil
+	}
+	c := *r
+	return &c
+}
+
+func (m *Memory) account(userID string) *AccountState {
+	a, ok := m.accounts[userID]
+	if !ok {
+		a = &AccountState{UserID: userID}
+		m.accounts[userID] = a
+	}
+	return a
+}
+
+func (m *Memory) BootstrapAccount(ctx context.Context, userID string, nowMs int64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	a := m.account(userID)
+	if a.Bootstrapped {
+		return false, nil
+	}
+	a.Bootstrapped = true
+	a.BootstrappedAt = nowMs
+	return true, nil
+}
+
+func (m *Memory) InsertDevice(ctx context.Context, d *Device) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	key := deviceKey(d.UserID, d.DeviceID)
+	if _, ok := m.devices[key]; ok {
+		// A device that already exists must never be re-created, and a
+		// terminal one must never be resurrected by re-registration.
+		return ErrDuplicate
+	}
+	m.devices[key] = cloneDevice(d)
+	return nil
+}
+
+func (m *Memory) GetDevice(ctx context.Context, userID, deviceID string) (*Device, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	d, ok := m.devices[deviceKey(userID, deviceID)]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return cloneDevice(d), nil
+}
+
+func (m *Memory) ListDevices(ctx context.Context, userID string) ([]*Device, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var out []*Device
+	for _, d := range m.devices {
+		if d.UserID == userID {
+			out = append(out, cloneDevice(d))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].DeviceID < out[j].DeviceID })
+	return out, nil
+}
+
+func (m *Memory) CountDevices(ctx context.Context, userID string) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	n := 0
+	for _, d := range m.devices {
+		if d.UserID == userID && !d.TrustState.IsTerminal() {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (m *Memory) UpdateDevice(ctx context.Context, d *Device) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	key := deviceKey(d.UserID, d.DeviceID)
+	existing, ok := m.devices[key]
+	if !ok {
+		return ErrNotFound
+	}
+	// REVOKED and EXPIRED are terminal. Refusing every write is the strongest
+	// form of the rule: a restored snapshot, a replayed authorization or a
+	// concurrent writer can never move such a device again.
+	if existing.TrustState.IsTerminal() {
+		return ErrTerminal
+	}
+	if d.TrustVersion < existing.TrustVersion {
+		return ErrConflict
+	}
+	m.devices[key] = cloneDevice(d)
+	return nil
+}
+
+func (m *Memory) AppendTrustRecord(ctx context.Context, r *TrustRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	key := deviceKey(r.UserID, r.DeviceID)
+	for _, existing := range m.trust[key] {
+		if existing.Version >= r.Version {
+			return ErrConflict
+		}
+	}
+	m.trust[key] = append(m.trust[key], cloneTrust(r))
+	return nil
+}
+
+func (m *Memory) ListTrustRecords(ctx context.Context, userID string) ([]*TrustRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var out []*TrustRecord
+	for key, records := range m.trust {
+		if len(key) > len(userID) && key[:len(userID)] == userID && key[len(userID)] == 0 {
+			for _, r := range records {
+				out = append(out, cloneTrust(r))
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].DeviceID != out[j].DeviceID {
+			return out[i].DeviceID < out[j].DeviceID
+		}
+		return out[i].Version < out[j].Version
+	})
+	return out, nil
+}
+
+func (m *Memory) InsertChallenge(ctx context.Context, c *Challenge) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, ok := m.challenges[c.ChallengeID]; ok {
+		return ErrDuplicate
+	}
+	m.challenges[c.ChallengeID] = cloneChallenge(c)
+	return nil
+}
+
+func (m *Memory) GetChallenge(ctx context.Context, challengeID string) (*Challenge, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	c, ok := m.challenges[challengeID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return cloneChallenge(c), nil
+}
+
+func (m *Memory) ConsumeChallenge(ctx context.Context, challengeID, byDeviceID string, nowMs int64) (*Challenge, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	c, ok := m.challenges[challengeID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	if c.Consumed {
+		return nil, ErrChallengeUsed
+	}
+	if c.ExpiresAt > 0 && nowMs > c.ExpiresAt {
+		return nil, ErrChallengeExpired
+	}
+	c.Consumed = true
+	c.ConsumedAt = nowMs
+	c.ConsumedByDevice = byDeviceID
+	return cloneChallenge(c), nil
+}
+
+func (m *Memory) NextDirectoryVersion(ctx context.Context, userID string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	a := m.account(userID)
+	a.DirectoryVersion++
+	return a.DirectoryVersion, nil
+}
+
+func (m *Memory) DirectoryVersion(ctx context.Context, userID string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.account(userID).DirectoryVersion, nil
+}
+
+func (m *Memory) NextSequence(ctx context.Context) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.sequence++
+	return m.sequence, nil
+}
+
+func (m *Memory) UpsertDirectoryEntry(ctx context.Context, e *DirectoryEntry) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	key := deviceKey(e.UserID, e.DeviceID)
+	if existing, ok := m.entries[key]; ok && existing.DirectoryVersion > e.DirectoryVersion {
+		return ErrConflict
+	}
+	m.entries[key] = cloneEntry(e)
+	return nil
+}
+
+func (m *Memory) DirectoryEntries(ctx context.Context, userID string, sinceSequence int64, limit int) ([]*DirectoryEntry, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var out []*DirectoryEntry
+	for _, e := range m.entries {
+		if e.UserID == userID && e.Sequence > sinceSequence {
+			out = append(out, cloneEntry(e))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Sequence < out[j].Sequence })
+	if limit > 0 && len(out) > limit {
+		return out[:limit], true, nil
+	}
+	return out, false, nil
+}
+
+func (m *Memory) BindToken(ctx context.Context, b *TokenBinding) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	key := tokenKey(b.UserID, b.PlatformID, b.TokenID)
+	if existing, ok := m.bindings[key]; ok && existing.DeviceID != b.DeviceID {
+		// A token must never be re-bound to another device: that would let a
+		// revoked device borrow a live token.
+		return ErrConflict
+	}
+	m.bindings[key] = cloneBinding(b)
+	return nil
+}
+
+func (m *Memory) DeviceForToken(ctx context.Context, userID string, platformID int32, tokenID string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	b, ok := m.bindings[tokenKey(userID, platformID, tokenID)]
+	if !ok {
+		return "", ErrNotFound
+	}
+	return b.DeviceID, nil
+}
+
+func (m *Memory) TokensForDevice(ctx context.Context, userID, deviceID string) ([]*TokenBinding, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var out []*TokenBinding
+	for _, b := range m.bindings {
+		if b.UserID == userID && b.DeviceID == deviceID {
+			out = append(out, cloneBinding(b))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].TokenID < out[j].TokenID })
+	return out, nil
+}
+
+func (m *Memory) DeleteTokenBindings(ctx context.Context, userID, deviceID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for key, b := range m.bindings {
+		if b.UserID == userID && b.DeviceID == deviceID {
+			delete(m.bindings, key)
+		}
+	}
+	return nil
+}
+
+func (m *Memory) AppendLoginRecord(ctx context.Context, r *LoginRecord) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	key := deviceKey(r.UserID, r.DeviceID)
+	m.logins[key] = append(m.logins[key], cloneLogin(r))
+	return nil
+}
+
+func (m *Memory) LoginRecords(ctx context.Context, userID, deviceID string, since int64, limit int) ([]*LoginRecord, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var out []*LoginRecord
+	for _, r := range m.logins[deviceKey(userID, deviceID)] {
+		if r.LoggedInAt >= since {
+			out = append(out, cloneLogin(r))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].LoggedInAt > out[j].LoggedInAt })
+	if limit > 0 && len(out) > limit {
+		return out[:limit], true, nil
+	}
+	return out, false, nil
+}
+
+func (m *Memory) Close(ctx context.Context) error { return nil }

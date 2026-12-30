@@ -36,10 +36,12 @@ func NewE2EERpcCmd() *E2EERpcCmd {
 	var e2eeConfig e2ee.Config
 	ret := &E2EERpcCmd{e2eeConfig: &e2eeConfig}
 	ret.configMap = map[string]any{
-		config.OpenIMRPCE2EECfgFileName:  &e2eeConfig.RpcConfig,
+		config.OpenIMRPCE2EECfgFileName: &e2eeConfig.RpcConfig,
 		config.ShareFileName:            &e2eeConfig.Share,
 		config.LocalCacheConfigFileName: &e2eeConfig.LocalCacheConfig,
 		config.DiscoveryConfigFilename:  &e2eeConfig.Discovery,
+		config.MongodbConfigFileName:    &e2eeConfig.MongoConfig,
+		config.RedisConfigFileName:      &e2eeConfig.RedisConfig,
 	}
 	ret.RootCmd = NewRootCmd(program.GetProcessName(), WithConfigMap(ret.configMap))
 	ret.ctx = context.WithValue(context.Background(), "version", version.Version)
