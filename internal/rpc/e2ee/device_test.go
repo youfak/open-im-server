@@ -91,6 +91,7 @@ type testEnv struct {
 	server *deviceServer
 	store  *e2eestore.Memory
 	kicker *fakeKicker
+	push   *fakePushInvalidator
 	now    int64
 }
 
@@ -98,7 +99,8 @@ func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	store := e2eestore.NewMemory()
 	kicker := &fakeKicker{}
-	env := &testEnv{store: store, kicker: kicker, now: testNow}
+	push := &fakePushInvalidator{}
+	env := &testEnv{store: store, kicker: kicker, push: push, now: testNow}
 	dirSeed := make([]byte, ed25519.SeedSize)
 	for i := range dirSeed {
 		dirSeed[i] = byte(200 + i)
@@ -113,14 +115,16 @@ func newTestEnv(t *testing.T) *testEnv {
 				TemporaryGuestAllowed: false,
 				SupportedCipherSuites: []string{testSuite},
 			},
-			Share:       config.Share{TenantID: "tenant-1"},
-			Store:       store,
-			TokenKicker: kicker,
-			Now:         func() int64 { return env.now },
+			Share:           config.Share{TenantID: "tenant-1"},
+			Store:           store,
+			TokenKicker:     kicker,
+			PushInvalidator: push,
+			Now:             func() int64 { return env.now },
 		},
 		store:    store,
 		now:      func() int64 { return env.now },
 		kick:     kicker,
+		push:     push,
 		dirKey:   ed25519.NewKeyFromSeed(dirSeed),
 		dirKeyID: "dir-test",
 	}

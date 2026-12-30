@@ -39,6 +39,7 @@ import (
 	"github.com/openimsdk/open-im-server/v3/internal/e2eestore"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
 	"github.com/openimsdk/open-im-server/v3/pkg/dbbuild"
+	"github.com/openimsdk/open-im-server/v3/pkg/rpcli"
 	"github.com/openimsdk/open-im-server/v3/version"
 	"github.com/openimsdk/tools/discovery"
 	"github.com/openimsdk/tools/errs"
@@ -47,6 +48,7 @@ import (
 	pbcapability "github.com/openimsdk/protocol/capability"
 	pbdevice "github.com/openimsdk/protocol/device"
 	pbe2ee "github.com/openimsdk/protocol/e2ee"
+	pbpush "github.com/openimsdk/protocol/push"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
@@ -67,6 +69,12 @@ type Config struct {
 	// the auth client here; without it a revocation still removes the bindings,
 	// but an already established connection is not kicked.
 	TokenKicker TokenKicker
+	// PushInvalidator removes the offline push target of a device whose trust
+	// was revoked. A deployment wires the push client here. It is only called
+	// when trust is revoked, never for an ordinary inactivation. The push store
+	// is keyed by (account, platform), so the invalidation is platform-scoped
+	// rather than device-scoped, which is recorded as a known gap.
+	PushInvalidator PushInvalidator
 	// Now returns Unix milliseconds. It exists so tests can pin time.
 	Now func() int64
 	// Members resolves the devices of a conversation for capability
@@ -189,11 +197,37 @@ func Start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegist
 			store = mongoStore
 		}
 
+		tokenKicker := cfg.TokenKicker
+		pushInvalidator := cfg.PushInvalidator
+		if client != nil {
+			if tokenKicker == nil && cfg.Discovery.RpcService.Auth != "" {
+				conn, err := client.GetConn(ctx, cfg.Discovery.RpcService.Auth)
+				if err != nil {
+					// The bindings are still removed and the directory version
+					// advances. The token-level kick is the part that needs the
+					// auth domain; record the gap instead of silently assuming
+					// the connection was kicked.
+					log.ZWarn(ctx, "auth service unavailable; revoked tokens are only rejected after their binding disappears", err)
+				} else {
+					tokenKicker = authTokenKicker{client: rpcli.NewAuthClient(conn)}
+				}
+			}
+			if pushInvalidator == nil && cfg.Discovery.RpcService.Push != "" {
+				conn, err := client.GetConn(ctx, cfg.Discovery.RpcService.Push)
+				if err != nil {
+					log.ZWarn(ctx, "push service unavailable; a trust revocation cannot invalidate its offline push target", err)
+				} else {
+					pushInvalidator = pushClientInvalidator{client: rpcli.NewPushMsgServiceClient(conn)}
+				}
+			}
+		}
+
 		pbdevice.RegisterDeviceServiceServer(server, &deviceServer{
 			config:   cfg,
 			store:    store,
 			now:      cfg.Now,
-			kick:     cfg.TokenKicker,
+			kick:     tokenKicker,
+			push:     pushInvalidator,
 			dirKey:   dirKey,
 			dirKeyID: keyID,
 		})
@@ -221,6 +255,34 @@ func Start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegist
 		"deviceService", deviceService,
 	)
 	return nil
+}
+
+// authTokenKicker adapts the existing auth service to the E2EE revocation
+// token kick. It marks the tokens as kicked; the gateway connection itself
+// carries no device identifier.
+type authTokenKicker struct {
+	client *rpcli.AuthClient
+}
+
+func (a authTokenKicker) KickTokens(ctx context.Context, tokens []string) error {
+	return a.client.KickTokens(ctx, tokens)
+}
+
+// pushClientInvalidator adapts the existing push service to the E2EE module.
+//
+// The push service removes a token by (account, platform), not by device, so a
+// trust revocation can only invalidate the platform target. That is the
+// strongest linkage the current push store supports and is recorded as a gap.
+type pushClientInvalidator struct {
+	client *rpcli.PushMsgServiceClient
+}
+
+func (p pushClientInvalidator) InvalidatePushToken(ctx context.Context, userID string, platformID int32) error {
+	_, err := p.client.DelUserPushToken(ctx, &pbpush.DelUserPushTokenReq{
+		UserID:     userID,
+		PlatformID: platformID,
+	})
+	return err
 }
 
 // GetStatus is the health and capability query of this domain.

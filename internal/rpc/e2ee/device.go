@@ -24,6 +24,7 @@ import (
 
 	"github.com/openimsdk/open-im-server/v3/internal/e2eesig"
 	"github.com/openimsdk/open-im-server/v3/internal/e2eestore"
+	"github.com/openimsdk/protocol/constant"
 	pbdevice "github.com/openimsdk/protocol/device"
 	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/log"
@@ -37,6 +38,19 @@ import (
 // were invalidated.
 type TokenKicker interface {
 	KickTokens(ctx context.Context, tokens []string) error
+}
+
+// PushInvalidator removes the offline push target of a device whose trust was
+// revoked.
+//
+// The existing offline push store is keyed by (account, platform), not by
+// device, so a real implementation can only invalidate a platform target. That
+// limitation is recorded rather than hidden: a revocation must never claim
+// per-device isolation at the push store. An implementation must return an
+// error when it cannot remove the target, so a revocation never succeeds while
+// push still reaches the revoked device.
+type PushInvalidator interface {
+	InvalidatePushToken(ctx context.Context, userID string, platformID int32) error
 }
 
 const (
@@ -62,6 +76,10 @@ type deviceServer struct {
 	// now is injectable so tests can pin time. It returns Unix milliseconds.
 	now  func() int64
 	kick TokenKicker
+	// push invalidates the offline push target of a device that loses trust.
+	// It is only called for a trust revocation, never for a plain
+	// inactivation, so the two linkages stay at different strengths.
+	push PushInvalidator
 	// dirKey signs directory checkpoints. It is the independent server
 	// directory signing key and must never be a user device key, the JWT
 	// secret or a TLS key.
@@ -109,6 +127,31 @@ func requireEd25519(algorithm pbdevice.SignatureAlgorithm, inputVersion string) 
 		return errs.ErrArgs.WrapMsg("unsupported signature input version")
 	}
 	return nil
+}
+
+// pushPlatformID maps a device platform to the platform identifier of the
+// existing offline push store. The two enumerations are not the same and must
+// never be cast: a cast would invalidate the token of the wrong platform. The
+// returned boolean is false when the push store cannot address the platform.
+func pushPlatformID(platform pbdevice.DevicePlatform) (int32, bool) {
+	switch platform {
+	case pbdevice.DevicePlatform_DEVICE_PLATFORM_IOS:
+		return constant.IOSPlatformID, true
+	case pbdevice.DevicePlatform_DEVICE_PLATFORM_ANDROID:
+		return constant.AndroidPlatformID, true
+	case pbdevice.DevicePlatform_DEVICE_PLATFORM_WEB:
+		return constant.WebPlatformID, true
+	case pbdevice.DevicePlatform_DEVICE_PLATFORM_WINDOWS:
+		return constant.WindowsPlatformID, true
+	case pbdevice.DevicePlatform_DEVICE_PLATFORM_MACOS:
+		return constant.OSXPlatformID, true
+	case pbdevice.DevicePlatform_DEVICE_PLATFORM_LINUX:
+		return constant.LinuxPlatformID, true
+	case pbdevice.DevicePlatform_DEVICE_PLATFORM_HARMONYOS:
+		return constant.HarmonyOSPlatformID, true
+	default:
+		return 0, false
+	}
 }
 
 func randomHex(n int) (string, error) {
@@ -533,7 +576,18 @@ func (s *deviceServer) AuthorizeDevice(ctx context.Context, req *pbdevice.Author
 //
 // A revocation is signed by a device that may act. It invalidates the token
 // bindings of the affected devices and kicks their tokens, which is what makes
-// a revoked device fail even while its token is still unexpired.
+// a revoked device fail even while its token is still unexpired. The gateway
+// connection carries no device identifier, so the kick can only be token-level;
+// that known gap is recorded and never presented as device-level isolation.
+//
+// RevokesTrust selects the linkage strength:
+//   - false: an ordinary inactivation (sign-out / offline). The device becomes
+//     INACTIVE and may act again, and its public key inventory is kept so peers
+//     can still reach it when it returns.
+//   - true: trust is revoked. REVOKED is terminal, the key package inventory is
+//     removed and the offline push target is invalidated. The cached capability
+//     declaration is deliberately kept so the monotonic watermark survives;
+//     the terminal trust state excludes the device from acting instead.
 func (s *deviceServer) RevokeDevice(ctx context.Context, req *pbdevice.RevokeDeviceReq) (*pbdevice.RevokeDeviceResp, error) {
 	userID, err := s.caller(ctx)
 	if err != nil {
@@ -618,6 +672,20 @@ func (s *deviceServer) RevokeDevice(ctx context.Context, req *pbdevice.RevokeDev
 		if target.TrustState.IsTerminal() {
 			continue
 		}
+		// A trust revocation must make the offline push target unreachable
+		// before the device is reported as revoked. The push store is keyed
+		// by (account, platform), so this is a platform-scoped invalidation,
+		// not a device-scoped one; the gap is recorded, never hidden behind a
+		// claim of per-device isolation.
+		if req.RevokesTrust && s.push != nil {
+			platformID, ok := pushPlatformID(pbdevice.DevicePlatform(target.Platform))
+			if !ok {
+				return nil, errs.ErrInternalServer.WrapMsg("cannot map the device platform to an offline push platform; the revocation cannot invalidate its push target")
+			}
+			if err := s.push.InvalidatePushToken(ctx, userID, platformID); err != nil {
+				return nil, err
+			}
+		}
 		target.TrustState = newState
 		target.TrustVersion++
 		target.TrustChangedAt = now
@@ -657,8 +725,15 @@ func (s *deviceServer) RevokeDevice(ctx context.Context, req *pbdevice.RevokeDev
 		// The key material of a revoked device leaves circulation with it: a
 		// peer must never be able to start a session with a credential that
 		// no longer belongs to a trusted device.
-		if err := s.store.DeleteKeyPackages(ctx, userID, target.DeviceID); err != nil {
-			return nil, err
+		//
+		// Only a loss of trust removes the inventory. A plain inactivation
+		// leaves the device trusted enough to act again, so destroying its
+		// public key material would apply a revocation effect to an ordinary
+		// sign-out.
+		if req.RevokesTrust {
+			if err := s.store.DeleteKeyPackages(ctx, userID, target.DeviceID); err != nil {
+				return nil, err
+			}
 		}
 		// The cached capability declaration of this device is deliberately
 		// kept: deleting it would drop the monotonic watermark, and a
@@ -680,7 +755,7 @@ func (s *deviceServer) RevokeDevice(ctx context.Context, req *pbdevice.RevokeDev
 	if err != nil {
 		return nil, err
 	}
-	log.ZInfo(ctx, "device revocation applied", "userID", userID, "revokedBy", revoker.DeviceID, "targets", len(targets))
+	log.ZInfo(ctx, "device revocation applied", "userID", userID, "revokedBy", revoker.DeviceID, "targets", len(targets), "revokesTrust", req.RevokesTrust)
 
 	return &pbdevice.RevokeDeviceResp{Notice: &pbdevice.DeviceRevocationNotice{
 		UserID:                userID,
@@ -777,11 +852,17 @@ func (s *deviceServer) GetDevice(ctx context.Context, req *pbdevice.GetDeviceReq
 		return nil, err
 	}
 	resp := &pbdevice.GetDeviceResp{Device: deviceToProto(device)}
+	// The trust record of a device is append-only. Return the highest version
+	// so an identity change (inactivation, revocation) is always the record a
+	// caller sees, never an older state that happens to come first.
+	var latest *e2eestore.TrustRecord
 	for _, r := range records {
-		if r.DeviceID == req.DeviceID {
-			resp.Trust = trustToProto(r)
-			break
+		if r.DeviceID == req.DeviceID && (latest == nil || r.Version > latest.Version) {
+			latest = r
 		}
+	}
+	if latest != nil {
+		resp.Trust = trustToProto(latest)
 	}
 	return resp, nil
 }
