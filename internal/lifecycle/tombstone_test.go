@@ -45,12 +45,13 @@ func forEveryone(opID string, seqs ...int64) Operation {
 // guarded the same way the protocol module guards its own.
 func TestTombstoneCarriesNoContentField(t *testing.T) {
 	forbidden := []string{"content", "body", "text", "attachment", "objectid", "key", "secret", "filename", "mime", "hash"}
-	typ := reflect.TypeOf(Tombstone{})
-	for i := 0; i < typ.NumField(); i++ {
-		name := strings.ToLower(typ.Field(i).Name)
-		for _, banned := range forbidden {
-			if strings.Contains(name, banned) {
-				t.Fatalf("Tombstone field %q carries %q; a tombstone must never carry content or a secret", typ.Field(i).Name, banned)
+	for _, typ := range []reflect.Type{reflect.TypeOf(Tombstone{}), reflect.TypeOf(RangeTombstone{})} {
+		for i := 0; i < typ.NumField(); i++ {
+			name := strings.ToLower(typ.Field(i).Name)
+			for _, banned := range forbidden {
+				if strings.Contains(name, banned) {
+					t.Fatalf("%s field %q carries %q; a tombstone must never carry content or a secret", typ.Name(), typ.Field(i).Name, banned)
+				}
 			}
 		}
 	}

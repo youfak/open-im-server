@@ -16,6 +16,7 @@ package lifecycle
 
 import (
 	"context"
+	"sort"
 	"sync"
 )
 
@@ -27,6 +28,7 @@ type MemoryStore struct {
 	version        int64
 	oldestRetained int64
 	tombstones     []Tombstone
+	ranges         []RangeTombstone
 	operations     map[string]recordedOperation
 }
 
@@ -60,14 +62,17 @@ func (s *MemoryStore) Append(_ context.Context, op Operation) (Result, error) {
 		replayed := recorded.result
 		replayed.Duplicate = true
 		replayed.Tombstones = copyTombstones(recorded.result.Tombstones)
+		replayed.Ranges = copyRanges(recorded.result.Ranges)
 		return replayed, nil
 	}
 
 	s.version++
 	version := s.version
 	tombstones := op.tombstonesFor(version)
+	ranges := op.rangesFor(version)
 	s.tombstones = append(s.tombstones, tombstones...)
-	result := Result{DeleteVersion: version, Tombstones: copyTombstones(tombstones)}
+	s.ranges = append(s.ranges, ranges...)
+	result := Result{DeleteVersion: version, Tombstones: copyTombstones(tombstones), Ranges: copyRanges(ranges)}
 	s.operations[op.OperationID] = recordedOperation{fingerprint: fingerprint, result: result}
 	return result, nil
 }
@@ -104,6 +109,21 @@ func (s *MemoryStore) Hidden(_ context.Context, conversationID string, userID st
 			hidden[t.Seq] = true
 		}
 	}
+	for _, r := range s.ranges {
+		if r.ConversationID != conversationID {
+			continue
+		}
+		if !r.Valid() {
+			// A stored record that cannot be interpreted must never be read
+			// as "nothing is hidden".
+			return nil, ErrUnreadableRecord
+		}
+		for seq := range wanted {
+			if r.Hides(seq, userID) {
+				hidden[seq] = true
+			}
+		}
+	}
 	return hidden, nil
 }
 
@@ -131,6 +151,14 @@ func (s *MemoryStore) List(_ context.Context, conversationID string, userID stri
 	// The stream is grouped by version so a page never splits one version.
 	var versions []int64
 	grouped := make(map[int64][]Tombstone)
+	groupedRanges := make(map[int64][]RangeTombstone)
+	seenVersion := make(map[int64]bool)
+	addVersion := func(version int64) {
+		if !seenVersion[version] {
+			seenVersion[version] = true
+			versions = append(versions, version)
+		}
+	}
 	for _, t := range s.tombstones {
 		if t.ConversationID != conversationID || t.DeleteVersion <= sinceDeleteVersion {
 			continue
@@ -138,21 +166,44 @@ func (s *MemoryStore) List(_ context.Context, conversationID string, userID stri
 		if !t.Hides(userID) {
 			continue
 		}
-		if _, seen := grouped[t.DeleteVersion]; !seen {
-			versions = append(versions, t.DeleteVersion)
-		}
+		addVersion(t.DeleteVersion)
 		grouped[t.DeleteVersion] = append(grouped[t.DeleteVersion], t)
 	}
+	for _, r := range s.ranges {
+		if r.ConversationID != conversationID {
+			continue
+		}
+		// Every record of the conversation is checked before the cursor is
+		// applied: a record the caller already passed cannot be trusted to
+		// have been applied correctly either.
+		if !r.Valid() {
+			return Page{}, ErrUnreadableRecord
+		}
+		if r.DeleteVersion <= sinceDeleteVersion {
+			continue
+		}
+		if !r.HidesUser(userID) {
+			continue
+		}
+		addVersion(r.DeleteVersion)
+		groupedRanges[r.DeleteVersion] = append(groupedRanges[r.DeleteVersion], r)
+	}
+	// The two record kinds are stored separately, so the versions are
+	// sorted instead of trusting the order they were appended in.
+	sort.Slice(versions, func(i, j int) bool { return versions[i] < versions[j] })
 
 	for i, version := range versions {
 		group := grouped[version]
+		groupRanges := groupedRanges[version]
+		size := len(page.Tombstones) + len(page.Ranges)
 		// A version larger than the limit is still returned whole: splitting it
 		// would let a caller apply half of one deletion operation.
-		if len(page.Tombstones) > 0 && len(page.Tombstones)+len(group) > limit {
+		if size > 0 && size+len(group)+len(groupRanges) > limit {
 			page.HasMore = true
 			break
 		}
 		page.Tombstones = append(page.Tombstones, group...)
+		page.Ranges = append(page.Ranges, groupRanges...)
 		page.DeleteVersion = version
 		page.NextSince = version
 		if i == len(versions)-1 {
@@ -183,6 +234,7 @@ func (s *MemoryStore) Compact(_ context.Context, keepFromVersion int64) (int, er
 		return 0, nil
 	}
 	kept := s.tombstones[:0]
+	keptRanges := s.ranges[:0]
 	removed := 0
 	for _, t := range s.tombstones {
 		if t.DeleteVersion < keepFromVersion {
@@ -191,7 +243,15 @@ func (s *MemoryStore) Compact(_ context.Context, keepFromVersion int64) (int, er
 		}
 		kept = append(kept, t)
 	}
+	for _, r := range s.ranges {
+		if r.DeleteVersion < keepFromVersion {
+			removed++
+			continue
+		}
+		keptRanges = append(keptRanges, r)
+	}
 	s.tombstones = kept
+	s.ranges = keptRanges
 	s.oldestRetained = keepFromVersion
 	return removed, nil
 }
@@ -201,6 +261,15 @@ func copyTombstones(in []Tombstone) []Tombstone {
 		return nil
 	}
 	out := make([]Tombstone, len(in))
+	copy(out, in)
+	return out
+}
+
+func copyRanges(in []RangeTombstone) []RangeTombstone {
+	if in == nil {
+		return nil
+	}
+	out := make([]RangeTombstone, len(in))
 	copy(out, in)
 	return out
 }

@@ -295,6 +295,35 @@ func (m *msgServer) clearConversation(ctx context.Context, conversationIDs []str
 	if err != nil {
 		return err
 	}
+	// The sequence lookup above opened a window in which a member could be
+	// removed or a role could change, so the permission is verified again at
+	// the moment of the commit. Nothing has been written yet, so the batch is
+	// still refused as a whole (maintainer decision 2026-12-31, ADR 0021).
+	for _, conv := range conversations {
+		if err := m.authorizeClear(ctx, conv, userID, scope); err != nil {
+			return err
+		}
+	}
+	// The deletion evidence must exist before anything is written: a message
+	// without a tombstone can come back from an old snapshot, an old cache, an
+	// old push or a restored backup. A cleared history is one range record per
+	// conversation, and its end is the server own maximum sequence, so a
+	// message sent while the clear runs stays visible.
+	//
+	// The request carries no operation identifier yet, so the server allocates
+	// one. A retry of such a request is therefore not idempotent across
+	// requests; it only records the same range again, which hides the same
+	// messages and nothing more.
+	for _, conv := range conversations {
+		through := maxSeqs[conv.ConversationID]
+		if through <= 0 {
+			// Nothing was ever written to this conversation.
+			continue
+		}
+		if _, err := m.recordRangeDeletion(ctx, conv.ConversationID, userID, scope, lifecycle.ReasonCleared, 1, through, ""); err != nil {
+			return err
+		}
+	}
 	if !isSyncOther {
 		setSeqs := m.getMinSeqs(maxSeqs)
 		if err := m.MsgDatabase.SetUserConversationsMinSeqs(ctx, userID, setSeqs); err != nil {

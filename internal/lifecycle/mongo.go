@@ -17,6 +17,7 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"sort"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
@@ -28,6 +29,7 @@ import (
 // or an attachment secret.
 const (
 	tombstoneCollection = "lifecycle_tombstone"
+	rangeCollection     = "lifecycle_range_tombstone"
 	operationCollection = "lifecycle_operation"
 	metaCollection      = "lifecycle_meta"
 	metaLedgerID        = "ledger"
@@ -37,6 +39,17 @@ type tombstoneDoc struct {
 	ConversationID string   `bson:"conversation_id"`
 	Seq            int64    `bson:"seq"`
 	ServerMsgID    string   `bson:"server_msg_id"`
+	Scope          int32    `bson:"scope"`
+	VisibleTo      []string `bson:"visible_to,omitempty"`
+	Reason         int32    `bson:"reason"`
+	DeleteVersion  int64    `bson:"delete_version"`
+	DeletedAt      int64    `bson:"deleted_at"`
+}
+
+type rangeDoc struct {
+	ConversationID string   `bson:"conversation_id"`
+	FromSeq        int64    `bson:"from_seq"`
+	ThroughSeq     int64    `bson:"through_seq"`
 	Scope          int32    `bson:"scope"`
 	VisibleTo      []string `bson:"visible_to,omitempty"`
 	Reason         int32    `bson:"reason"`
@@ -62,6 +75,7 @@ type metaDoc struct {
 // and deployments run this one.
 type MongoStore struct {
 	tombstones *mongo.Collection
+	ranges     *mongo.Collection
 	operations *mongo.Collection
 	meta       *mongo.Collection
 }
@@ -75,12 +89,20 @@ func NewMongoStore(db *mongo.Database) (*MongoStore, error) {
 	}
 	s := &MongoStore{
 		tombstones: db.Collection(tombstoneCollection),
+		ranges:     db.Collection(rangeCollection),
 		operations: db.Collection(operationCollection),
 		meta:       db.Collection(metaCollection),
 	}
 	ctx := context.Background()
 	if _, err := s.tombstones.Indexes().CreateMany(ctx, []mongo.IndexModel{
 		{Keys: bson.D{{Key: "conversation_id", Value: 1}, {Key: "seq", Value: 1}}},
+		{Keys: bson.D{{Key: "conversation_id", Value: 1}, {Key: "delete_version", Value: 1}}},
+		{Keys: bson.D{{Key: "delete_version", Value: 1}}},
+	}); err != nil {
+		return nil, err
+	}
+	if _, err := s.ranges.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "conversation_id", Value: 1}, {Key: "from_seq", Value: 1}}},
 		{Keys: bson.D{{Key: "conversation_id", Value: 1}, {Key: "delete_version", Value: 1}}},
 		{Keys: bson.D{{Key: "delete_version", Value: 1}}},
 	}); err != nil {
@@ -106,6 +128,32 @@ func toDoc(t Tombstone) tombstoneDoc {
 		Reason:         int32(t.Reason),
 		DeleteVersion:  t.DeleteVersion,
 		DeletedAt:      t.DeletedAt,
+	}
+}
+
+func toRangeDoc(r RangeTombstone) rangeDoc {
+	return rangeDoc{
+		ConversationID: r.ConversationID,
+		FromSeq:        r.From,
+		ThroughSeq:     r.Through,
+		Scope:          int32(r.Scope),
+		VisibleTo:      r.VisibleTo,
+		Reason:         int32(r.Reason),
+		DeleteVersion:  r.DeleteVersion,
+		DeletedAt:      r.DeletedAt,
+	}
+}
+
+func fromRangeDoc(d rangeDoc) RangeTombstone {
+	return RangeTombstone{
+		ConversationID: d.ConversationID,
+		From:           d.FromSeq,
+		Through:        d.ThroughSeq,
+		Scope:          Scope(d.Scope),
+		VisibleTo:      d.VisibleTo,
+		Reason:         Reason(d.Reason),
+		DeleteVersion:  d.DeleteVersion,
+		DeletedAt:      d.DeletedAt,
 	}
 }
 
@@ -170,6 +218,7 @@ func (s *MongoStore) replay(ctx context.Context, op Operation, fingerprint strin
 	return Result{
 		DeleteVersion: rec.DeleteVersion,
 		Tombstones:    copyTombstones(op.tombstonesFor(rec.DeleteVersion)),
+		Ranges:        copyRanges(op.rangesFor(rec.DeleteVersion)),
 		Duplicate:     true,
 	}, true, nil
 }
@@ -217,18 +266,33 @@ func (s *MongoStore) Append(ctx context.Context, op Operation) (Result, error) {
 	}
 
 	tombstones := op.tombstonesFor(version)
+	ranges := op.rangesFor(version)
 	docs := make([]interface{}, 0, len(tombstones))
 	for _, t := range tombstones {
 		docs = append(docs, toDoc(t))
 	}
+	rangeDocs := make([]interface{}, 0, len(ranges))
+	for _, r := range ranges {
+		rangeDocs = append(rangeDocs, toRangeDoc(r))
+	}
+	rollback := func() {
+		_, _ = s.tombstones.DeleteMany(ctx, bson.M{"delete_version": version})
+		_, _ = s.ranges.DeleteMany(ctx, bson.M{"delete_version": version})
+		_, _ = s.operations.DeleteOne(ctx, bson.M{"operation_id": op.OperationID})
+	}
 	if len(docs) > 0 {
 		if _, err := s.tombstones.InsertMany(ctx, docs); err != nil {
-			_, _ = s.tombstones.DeleteMany(ctx, bson.M{"delete_version": version})
-			_, _ = s.operations.DeleteOne(ctx, bson.M{"operation_id": op.OperationID})
+			rollback()
 			return Result{}, err
 		}
 	}
-	return Result{DeleteVersion: version, Tombstones: copyTombstones(tombstones)}, nil
+	if len(rangeDocs) > 0 {
+		if _, err := s.ranges.InsertMany(ctx, rangeDocs); err != nil {
+			rollback()
+			return Result{}, err
+		}
+	}
+	return Result{DeleteVersion: version, Tombstones: copyTombstones(tombstones), Ranges: copyRanges(ranges)}, nil
 }
 
 // Hidden implements Store. On any error the caller must not treat a message
@@ -266,6 +330,35 @@ func (s *MongoStore) Hidden(ctx context.Context, conversationID string, userID s
 	if err := cur.Err(); err != nil {
 		return nil, err
 	}
+	// A cleared history is one range record, so it is evaluated here instead
+	// of being expanded into one record per message. Every record of the
+	// conversation is read and checked, exactly like MemoryStore: filtering
+	// in the database would skip a corrupt record that happens not to
+	// overlap the requested sequences, and the two implementations must
+	// behave identically.
+	rcur, err := s.ranges.Find(ctx, bson.M{"conversation_id": conversationID})
+	if err != nil {
+		return nil, err
+	}
+	defer rcur.Close(ctx)
+	for rcur.Next(ctx) {
+		var d rangeDoc
+		if err := rcur.Decode(&d); err != nil {
+			return nil, err
+		}
+		r := fromRangeDoc(d)
+		if !r.Valid() {
+			return nil, ErrUnreadableRecord
+		}
+		for _, seq := range seqs {
+			if r.Hides(seq, userID) {
+				hidden[seq] = true
+			}
+		}
+	}
+	if err := rcur.Err(); err != nil {
+		return nil, err
+	}
 	return hidden, nil
 }
 
@@ -301,6 +394,14 @@ func (s *MongoStore) List(ctx context.Context, conversationID string, userID str
 
 	var versions []int64
 	grouped := make(map[int64][]Tombstone)
+	groupedRanges := make(map[int64][]RangeTombstone)
+	seenVersion := make(map[int64]bool)
+	addVersion := func(version int64) {
+		if !seenVersion[version] {
+			seenVersion[version] = true
+			versions = append(versions, version)
+		}
+	}
 	for cur.Next(ctx) {
 		var d tombstoneDoc
 		if err := cur.Decode(&d); err != nil {
@@ -310,23 +411,57 @@ func (s *MongoStore) List(ctx context.Context, conversationID string, userID str
 		if !t.Hides(userID) {
 			continue
 		}
-		if _, seen := grouped[t.DeleteVersion]; !seen {
-			versions = append(versions, t.DeleteVersion)
-		}
+		addVersion(t.DeleteVersion)
 		grouped[t.DeleteVersion] = append(grouped[t.DeleteVersion], t)
 	}
 	if err := cur.Err(); err != nil {
 		return Page{}, err
 	}
 
+	// Every record of the conversation is read and checked before the cursor
+	// is applied, exactly like MemoryStore.
+	rcur, err := s.ranges.Find(ctx, bson.M{"conversation_id": conversationID},
+		options.Find().SetSort(bson.D{{Key: "delete_version", Value: 1}, {Key: "from_seq", Value: 1}}))
+	if err != nil {
+		return Page{}, err
+	}
+	defer rcur.Close(ctx)
+	for rcur.Next(ctx) {
+		var d rangeDoc
+		if err := rcur.Decode(&d); err != nil {
+			return Page{}, err
+		}
+		r := fromRangeDoc(d)
+		if !r.Valid() {
+			return Page{}, ErrUnreadableRecord
+		}
+		if r.DeleteVersion <= sinceDeleteVersion {
+			continue
+		}
+		if !r.HidesUser(userID) {
+			continue
+		}
+		addVersion(r.DeleteVersion)
+		groupedRanges[r.DeleteVersion] = append(groupedRanges[r.DeleteVersion], r)
+	}
+	if err := rcur.Err(); err != nil {
+		return Page{}, err
+	}
+	// The two record kinds live in two collections, so the versions are
+	// sorted instead of trusting the order the cursors returned.
+	sort.Slice(versions, func(i, j int) bool { return versions[i] < versions[j] })
+
 	for i, version := range versions {
 		group := grouped[version]
+		groupRanges := groupedRanges[version]
+		size := len(page.Tombstones) + len(page.Ranges)
 		// A version larger than the limit is still returned whole.
-		if len(page.Tombstones) > 0 && len(page.Tombstones)+len(group) > limit {
+		if size > 0 && size+len(group)+len(groupRanges) > limit {
 			page.HasMore = true
 			break
 		}
 		page.Tombstones = append(page.Tombstones, group...)
+		page.Ranges = append(page.Ranges, groupRanges...)
 		page.DeleteVersion = version
 		page.NextSince = version
 		if i == len(versions)-1 {
@@ -366,11 +501,15 @@ func (s *MongoStore) Compact(ctx context.Context, keepFromVersion int64) (int, e
 	if err != nil {
 		return 0, err
 	}
+	rangeRes, err := s.ranges.DeleteMany(ctx, bson.M{"delete_version": bson.M{"$lt": keepFromVersion}})
+	if err != nil {
+		return 0, err
+	}
 	if _, err := s.meta.UpdateOne(ctx,
 		bson.M{"_id": metaLedgerID},
 		bson.M{"$max": bson.M{"oldest_retained": keepFromVersion}},
 	); err != nil {
 		return 0, err
 	}
-	return int(res.DeletedCount), nil
+	return int(res.DeletedCount) + int(rangeRes.DeletedCount), nil
 }

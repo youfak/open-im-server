@@ -41,41 +41,25 @@ func newOperationID() string {
 	return "srv-" + hex.EncodeToString(b[:])
 }
 
-// recordDeletion appends the tombstones of one authorized deletion.
+// appendOperation records one authorized deletion in the ledger.
 //
 // It must be called before anything is removed: a message without a
 // tombstone can come back from an old snapshot, an old cache, an old push
 // or a restored backup. A refusal therefore writes nothing at all.
-func (m *msgServer) recordDeletion(
-	ctx context.Context,
-	conversationID string,
-	actorUserID string,
-	scope lifecycle.Scope,
-	reason lifecycle.Reason,
-	seqs []int64,
-	operationID string,
-) (lifecycle.Result, error) {
+func (m *msgServer) appendOperation(ctx context.Context, op lifecycle.Operation) (lifecycle.Result, error) {
 	if m.tombstones == nil {
 		return lifecycle.Result{}, servererrs.ErrInternalServer.WrapMsg("deletion evidence is not available")
 	}
-	if operationID == "" {
+	if op.OperationID == "" {
 		// An old client has no stable identifier. The server allocates one so
 		// the deletion state stays idempotent, but a retry of such a request
 		// is not guaranteed to be idempotent across requests.
-		operationID = newOperationID()
-		if operationID == "" {
+		op.OperationID = newOperationID()
+		if op.OperationID == "" {
 			return lifecycle.Result{}, servererrs.ErrInternalServer.WrapMsg("deletion operation identifier could not be allocated")
 		}
 	}
-	op := lifecycle.Operation{
-		OperationID:    operationID,
-		ConversationID: conversationID,
-		ActorUserID:    actorUserID,
-		Seqs:           seqs,
-		Scope:          scope,
-		Reason:         reason,
-		NowMs:          timeutil.GetCurrentTimestampByMill(),
-	}
+	op.NowMs = timeutil.GetCurrentTimestampByMill()
 	res, err := m.tombstones.Append(ctx, op)
 	switch {
 	case err == nil:
@@ -89,6 +73,56 @@ func (m *msgServer) recordDeletion(
 	default:
 		return lifecycle.Result{}, servererrs.ErrInternalServer.WrapMsg("deletion evidence could not be recorded")
 	}
+}
+
+// recordDeletion appends the tombstones of one authorized deletion of
+// enumerated sequences.
+func (m *msgServer) recordDeletion(
+	ctx context.Context,
+	conversationID string,
+	actorUserID string,
+	scope lifecycle.Scope,
+	reason lifecycle.Reason,
+	seqs []int64,
+	operationID string,
+) (lifecycle.Result, error) {
+	return m.appendOperation(ctx, lifecycle.Operation{
+		OperationID:    operationID,
+		ConversationID: conversationID,
+		ActorUserID:    actorUserID,
+		Seqs:           seqs,
+		Scope:          scope,
+		Reason:         reason,
+	})
+}
+
+// recordRangeDeletion appends the evidence of one authorized history clear.
+//
+// A clear is recorded as a single range record, because enumerating it would
+// write one tombstone per message: a conversation with a million messages
+// would write a million records for one operation (maintainer decision
+// 2026-12-31, ADR 0021).
+//
+// The through sequence must be the server's own maximum, never a client
+// value, so a message sent while the clear is running stays visible.
+func (m *msgServer) recordRangeDeletion(
+	ctx context.Context,
+	conversationID string,
+	actorUserID string,
+	scope lifecycle.Scope,
+	reason lifecycle.Reason,
+	from int64,
+	through int64,
+	operationID string,
+) (lifecycle.Result, error) {
+	return m.appendOperation(ctx, lifecycle.Operation{
+		OperationID:    operationID,
+		ConversationID: conversationID,
+		ActorUserID:    actorUserID,
+		Range:          &lifecycle.SeqRange{From: from, Through: through},
+		Scope:          scope,
+		Reason:         reason,
+	})
 }
 
 // filterHidden removes the messages a tombstone hides from userID.

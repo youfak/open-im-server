@@ -54,6 +54,9 @@ var (
 	// ErrOperationConflict means the operation identifier was already used with
 	// different parameters. The request must be refused rather than applied.
 	ErrOperationConflict = errors.New("lifecycle: operation identifier reused with different parameters")
+	// ErrUnreadableRecord means a stored record cannot be interpreted. The
+	// caller must refuse instead of treating the message as visible.
+	ErrUnreadableRecord = errors.New("lifecycle: stored record cannot be interpreted")
 )
 
 // MaxSeqsPerOperation bounds one deletion operation. The protocol does not
@@ -142,6 +145,75 @@ func (t Tombstone) Hides(userID string) bool {
 	}
 }
 
+// SeqRange is one inclusive sequence range. It exists because clearing a
+// history must not create one tombstone per message: a conversation with a
+// million messages would otherwise write a million records for one
+// authorized operation (maintainer decision 2026-12-31, ADR 0021).
+type SeqRange struct {
+	// From is the first hidden sequence and is inclusive. It must be positive.
+	From int64
+	// Through is the last hidden sequence and is inclusive. It must never be
+	// smaller than From. It is resolved by the server from its own sequence
+	// counter and is never taken from a client.
+	Through int64
+}
+
+// RangeTombstone hides a whole sequence range.
+//
+// It carries no message body and no attachment secret, exactly like
+// Tombstone; the field names of both are guarded by tombstone_test.go.
+type RangeTombstone struct {
+	ConversationID string
+	From           int64
+	Through        int64
+	Scope          Scope
+	// VisibleTo is empty only for ScopeForEveryone. For ScopeForMe it holds
+	// exactly the account the deletion is isolated to.
+	VisibleTo []string
+	Reason    Reason
+	// DeleteVersion is monotonic and never reused.
+	DeleteVersion int64
+	// DeletedAt is server time in unix milliseconds.
+	DeletedAt int64
+}
+
+// Hides reports whether this range removes seq from userID's view.
+//
+// A sequence outside the range is never hidden by this record. Inside the
+// range an unknown scope hides for everyone: a record that cannot be
+// interpreted must never be read as "still visible".
+func (r RangeTombstone) Hides(seq int64, userID string) bool {
+	if seq < r.From || seq > r.Through {
+		return false
+	}
+	return r.HidesUser(userID)
+}
+
+// HidesUser reports whether this record removes anything from userID's
+// view, whatever the sequence. An unknown scope hides for everyone.
+func (r RangeTombstone) HidesUser(userID string) bool {
+	switch r.Scope {
+	case ScopeForEveryone:
+		return true
+	case ScopeForMe:
+		for _, v := range r.VisibleTo {
+			if v == userID {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
+}
+
+// Valid reports whether this record can be interpreted at all. An
+// implementation must refuse to answer instead of guessing when it cannot,
+// because guessing "visible" would resurrect a deleted message.
+func (r RangeTombstone) Valid() bool {
+	return r.ConversationID != "" && r.From > 0 && r.Through >= r.From
+}
+
 // Operation is one authorized deletion request.
 //
 // The caller is responsible for authorization; this package only refuses
@@ -151,9 +223,14 @@ type Operation struct {
 	OperationID    string
 	ConversationID string
 	ActorUserID    string
-	Seqs           []int64
-	Scope          Scope
-	Reason         Reason
+	// Seqs enumerates the deleted sequences. Exactly one of Seqs and Range
+	// must be set.
+	Seqs []int64
+	// Range hides a whole sequence range instead of enumerated sequences. It
+	// is how a history clear is recorded.
+	Range  *SeqRange
+	Scope  Scope
+	Reason Reason
 	// NowMs is server time in unix milliseconds.
 	NowMs int64
 }
@@ -169,13 +246,17 @@ func (op Operation) fingerprint() string {
 	for _, s := range seqs {
 		parts = append(parts, strconv.FormatInt(s, 10))
 	}
+	targets := "seqs:" + strings.Join(parts, ",")
+	if op.Range != nil {
+		targets = "range:" + strconv.FormatInt(op.Range.From, 10) + "-" + strconv.FormatInt(op.Range.Through, 10)
+	}
 	return strings.Join([]string{
 		op.OperationID,
 		op.ConversationID,
 		op.ActorUserID,
 		strconv.Itoa(int(op.Scope)),
 		strconv.Itoa(int(op.Reason)),
-		strings.Join(parts, ","),
+		targets,
 	}, "|")
 }
 
@@ -188,21 +269,32 @@ func (op Operation) Validate() error {
 	if op.NowMs <= 0 {
 		return ErrInvalidArgument
 	}
-	if len(op.Seqs) == 0 {
-		return ErrInvalidArgument
-	}
-	if len(op.Seqs) > MaxSeqsPerOperation {
-		return ErrBatchTooLarge
-	}
-	seen := make(map[int64]struct{}, len(op.Seqs))
-	for _, seq := range op.Seqs {
-		if seq <= 0 {
+	if op.Range != nil {
+		// A range and an enumerated list are two different requests; carrying
+		// both would leave it unclear which one the operation record describes.
+		if len(op.Seqs) > 0 {
 			return ErrInvalidArgument
 		}
-		if _, dup := seen[seq]; dup {
+		if op.Range.From <= 0 || op.Range.Through < op.Range.From {
 			return ErrInvalidArgument
 		}
-		seen[seq] = struct{}{}
+	} else {
+		if len(op.Seqs) == 0 {
+			return ErrInvalidArgument
+		}
+		if len(op.Seqs) > MaxSeqsPerOperation {
+			return ErrBatchTooLarge
+		}
+		seen := make(map[int64]struct{}, len(op.Seqs))
+		for _, seq := range op.Seqs {
+			if seq <= 0 {
+				return ErrInvalidArgument
+			}
+			if _, dup := seen[seq]; dup {
+				return ErrInvalidArgument
+			}
+			seen[seq] = struct{}{}
+		}
 	}
 	if op.Scope != ScopeForMe && op.Scope != ScopeForEveryone {
 		return ErrScopeNotAllowed
@@ -235,12 +327,38 @@ func (op Operation) tombstonesFor(version int64) []Tombstone {
 	return out
 }
 
+// rangesFor builds the range record of one operation, or nothing when the
+// operation enumerates sequences. ScopeForMe is isolated to the actor and
+// never carries an empty VisibleTo, because an empty VisibleTo means "the
+// whole conversation".
+func (op Operation) rangesFor(version int64) []RangeTombstone {
+	if op.Range == nil {
+		return nil
+	}
+	r := RangeTombstone{
+		ConversationID: op.ConversationID,
+		From:           op.Range.From,
+		Through:        op.Range.Through,
+		Scope:          op.Scope,
+		Reason:         op.Reason,
+		DeleteVersion:  version,
+		DeletedAt:      op.NowMs,
+	}
+	if op.Scope == ScopeForMe {
+		r.VisibleTo = []string{op.ActorUserID}
+	}
+	return []RangeTombstone{r}
+}
+
 // Result is what one operation produced.
 type Result struct {
 	// DeleteVersion is the version assigned to this operation. Every tombstone
 	// of the operation shares it, so a device applies a version atomically.
 	DeleteVersion int64
 	Tombstones    []Tombstone
+	// Ranges holds the range records of the same operation. A caller must
+	// apply them together with the tombstones of that version.
+	Ranges []RangeTombstone
 	// Duplicate is true when the operation identifier was replayed with
 	// identical parameters. Nothing new was written.
 	Duplicate bool
@@ -249,6 +367,9 @@ type Result struct {
 // Page is one page of the tombstone stream.
 type Page struct {
 	Tombstones []Tombstone
+	// Ranges holds the range records of the same versions. A caller must apply
+	// them together with the tombstones of their version.
+	Ranges []RangeTombstone
 	// DeleteVersion is the newest version in this page, or the requested
 	// cursor when the page is empty.
 	DeleteVersion int64

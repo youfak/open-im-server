@@ -34,11 +34,17 @@ type Store interface {
 	//   - a delete version is never reused and never decreases;
 	//   - ScopeForMe is isolated to the actor and never carries an empty
 	//     VisibleTo.
+	//   - exactly one of Operation.Seqs and Operation.Range is set; a range
+	//     records a whole cleared history as one record instead of one
+	//     record per message.
 	Append(ctx context.Context, op Operation) (Result, error)
 
 	// Hidden reports which of the given sequences are removed from userID's
 	// view. An unknown scope hides for everyone. An empty sequence list returns
-	// an empty map. On error the caller must not treat the message as visible.
+	// an empty map. Range records are evaluated together with the enumerated
+	// ones. A stored record that cannot be interpreted returns
+	// ErrUnreadableRecord. On any error the caller must not treat the message
+	// as visible.
 	Hidden(ctx context.Context, conversationID string, userID string, seqs []int64) (map[int64]bool, error)
 
 	// List returns the tombstones userID has not applied yet, oldest first.
@@ -49,6 +55,8 @@ type Store interface {
 	//     disclosed;
 	//   - a page never splits one version, so a caller never applies half of a
 	//     version; a version larger than the limit is still returned whole;
+	//   - Page.Ranges carries the range records of the same versions and must
+	//     be applied together with Page.Tombstones;
 	//   - NeedsFullSnapshot is set when the cursor fell behind the retention
 	//     window, and the caller must then take a full trusted snapshot.
 	List(ctx context.Context, conversationID string, userID string, sinceDeleteVersion int64, limit int) (Page, error)
