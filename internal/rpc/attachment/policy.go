@@ -3,6 +3,7 @@ package attachment
 import (
 	"time"
 
+	lifecycle "github.com/openimsdk/open-im-server/v3/internal/attachment"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
 	pbattachment "github.com/openimsdk/protocol/attachment"
 	"github.com/openimsdk/tools/errs"
@@ -12,8 +13,9 @@ const (
 	minObjectIDLength = 32
 	maxObjectIDLength = 128
 	// minStorageTTL keeps a request from turning a storage lifetime into a
-	// value that expires before the upload can finish.
-	minStorageTTL = time.Minute
+	// value that expires before the upload can finish. The authoritative rule
+	// lives in the lifecycle domain (T10.11).
+	minStorageTTL = lifecycle.MinStorageLifetime
 )
 
 // allowedChecksumAlgorithms is a closed set.
@@ -65,49 +67,33 @@ func validateChecksum(algorithm string, checksum []byte) error {
 
 // clampStorageTTL returns the authoritative SERVER STORAGE lifetime.
 //
-// A sender may shorten the lifetime, never extend it beyond the deployment
-// maximum, and PERMANENT only takes effect when no forced expiry policy
-// applies. A zero result with a nil error means no storage expiry at all.
+// The rule itself lives in the lifecycle domain (T10.11), so the RPC, the
+// collector and the lifecycle manager can never disagree about it. A sender
+// may shorten the lifetime, never extend it beyond the deployment maximum, and
+// PERMANENT only takes effect when no forced expiry policy applies. A zero
+// result with a nil error means no storage expiry at all.
+//
+// The group policy is deliberately nil here: a group-shared policy needs a
+// group policy lookup, which is not wired yet. Until it is, only the
+// deployment policy applies, and no group may extend the deployment maximum.
 func clampStorageTTL(
 	cfg config.Attachment,
 	policy pbattachment.AttachmentStoragePolicy,
 	requestedSeconds int64,
 ) (time.Duration, error) {
-	maxTTL := cfg.MaxStorageTTL
-	switch policy {
-	case pbattachment.AttachmentStoragePolicy_ATTACHMENT_STORAGE_POLICY_UNSPECIFIED,
-		pbattachment.AttachmentStoragePolicy_ATTACHMENT_STORAGE_POLICY_DEFAULT:
-		return clampToMax(cfg.DefaultStorageTTL, maxTTL), nil
-	case pbattachment.AttachmentStoragePolicy_ATTACHMENT_STORAGE_POLICY_FOLLOW_MESSAGE:
-		// The lifetime of the message is not known before a message references
-		// the object, so it cannot be resolved here. A server that cannot honour
-		// the proposal must fail the call rather than silently substituting
-		// another lifetime.
-		return 0, errs.New("attachment: FOLLOW_MESSAGE cannot be resolved before the object is bound to a message").Wrap()
-	case pbattachment.AttachmentStoragePolicy_ATTACHMENT_STORAGE_POLICY_FIXED_TTL:
-		if requestedSeconds <= 0 {
-			return 0, errs.New("attachment: a fixed storage lifetime needs a positive number of seconds").Wrap()
+	// A huge request must not overflow into a negative duration: it is clamped
+	// to the deployment maximum anyway.
+	requested := time.Duration(0)
+	if requestedSeconds > 0 {
+		const maxSeconds = int64(1<<62) / int64(time.Second)
+		if requestedSeconds > maxSeconds {
+			requestedSeconds = maxSeconds
 		}
-		requested := time.Duration(requestedSeconds) * time.Second
-		if requested < minStorageTTL {
-			requested = minStorageTTL
-		}
-		return clampToMax(requested, maxTTL), nil
-	case pbattachment.AttachmentStoragePolicy_ATTACHMENT_STORAGE_POLICY_PERMANENT:
-		// Permanent only takes effect when no forced expiry policy applies. A
-		// configured deployment maximum IS such a policy.
-		if maxTTL > 0 {
-			return maxTTL, nil
-		}
-		return 0, nil
-	default:
-		return 0, errs.New("attachment: unknown storage policy").Wrap()
+		requested = time.Duration(requestedSeconds) * time.Second
 	}
-}
-
-func clampToMax(ttl, maxTTL time.Duration) time.Duration {
-	if maxTTL > 0 && ttl > maxTTL {
-		return maxTTL
-	}
-	return ttl
+	return lifecycle.ClampStorageLifetime(
+		lifecycle.StorageLifetimeRequest{Policy: policy, RequestedTTL: requested},
+		lifecycle.DeploymentPolicy{DefaultTTL: cfg.DefaultStorageTTL, MaxTTL: cfg.MaxStorageTTL},
+		nil,
+	)
 }
