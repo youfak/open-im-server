@@ -448,6 +448,50 @@ func (e *E2EE) GetConfigFileName() string {
 	return OpenIMRPCE2EECfgFileName
 }
 
+// Attachment holds the configuration of the E2EE attachment RPC domain.
+//
+// It is deliberately separate from the legacy `third` object configuration:
+// an E2EE attachment must never travel through the plaintext upload path, and
+// it must never be deduplicated on a plaintext hash.
+type Attachment struct {
+	RPC            RPC            `yaml:"rpc"`
+	Prometheus     Prometheus     `yaml:"prometheus"`
+	RateLimiter    RateLimiter    `yaml:"rateLimiter"`
+	CircuitBreaker CircuitBreaker `yaml:"circuitBreaker"`
+
+	// Enabled answers whether this deployment offers E2EE attachments at all.
+	// A deployment that does not must refuse the RPCs instead of quietly
+	// serving them.
+	Enabled bool `yaml:"enabled"`
+
+	// ObjectKeyPrefix is prepended to every object key. It must not encode
+	// anything about the attachment itself.
+	ObjectKeyPrefix string `yaml:"objectKeyPrefix"`
+
+	// DefaultStorageTTL is the SERVER STORAGE lifetime a request gets when it
+	// asks for the deployment default.
+	DefaultStorageTTL time.Duration `yaml:"defaultStorageTTL"`
+	// MaxStorageTTL is the deployment maximum. A sender may shorten the
+	// lifetime, never extend it beyond this value.
+	MaxStorageTTL time.Duration `yaml:"maxStorageTTL"`
+	// UploadSessionTTL is how long an unfinished upload session stays usable.
+	UploadSessionTTL time.Duration `yaml:"uploadSessionTTL"`
+	// UnreferencedTTL reclaims an uploaded object no message ever referenced.
+	UnreferencedTTL time.Duration `yaml:"unreferencedTTL"`
+	// DownloadCredentialTTL is how long a download credential stays valid. It
+	// must stay short: a signed URL cannot be withdrawn before it expires.
+	DownloadCredentialTTL time.Duration `yaml:"downloadCredentialTTL"`
+
+	// MaxCiphertextLength bounds one object.
+	MaxCiphertextLength int64 `yaml:"maxCiphertextLength"`
+	// MaxParts bounds the number of transfer parts of one upload.
+	MaxParts int32 `yaml:"maxParts"`
+}
+
+func (a *Attachment) GetConfigFileName() string {
+	return OpenIMRPCAttachmentCfgFileName
+}
+
 type Conversation struct {
 	RPC            RPC            `yaml:"rpc"`
 	Prometheus     Prometheus     `yaml:"prometheus"`
@@ -1045,6 +1089,7 @@ const (
 	OpenIMRPCAuthCfgFileName         = "openim-rpc-auth.yml"
 	OpenIMRPCConversationCfgFileName = "openim-rpc-conversation.yml"
 	OpenIMRPCE2EECfgFileName         = "openim-rpc-e2ee.yml"
+	OpenIMRPCAttachmentCfgFileName   = "openim-attachment.yml"
 	OpenIMRPCFriendCfgFileName       = "openim-rpc-friend.yml"
 	OpenIMRPCGroupCfgFileName        = "openim-rpc-group.yml"
 	OpenIMRPCMsgCfgFileName          = "openim-rpc-msg.yml"

@@ -76,8 +76,15 @@ type attachmentSessionDoc struct {
 	ExpiresAt                  int64                 `bson:"expires_at"`
 	State                      AttachmentUploadState `bson:"state"`
 	CiphertextLength           int64                 `bson:"ciphertext_length"`
-	CreatedAt                  int64                 `bson:"created_at"`
-	UpdatedAt                  int64                 `bson:"updated_at"`
+	// ProviderUploadID is the upload identifier of the object storage. It is
+	// what an abort has to name, and it must survive a restart.
+	ProviderUploadID string `bson:"provider_upload_id"`
+	// ChecksumAlgorithm and CiphertextChecksum are the transport check the
+	// client declared. They are never used for deduplication.
+	ChecksumAlgorithm  string `bson:"checksum_algorithm"`
+	CiphertextChecksum []byte `bson:"ciphertext_checksum"`
+	CreatedAt          int64  `bson:"created_at"`
+	UpdatedAt          int64  `bson:"updated_at"`
 }
 
 type attachmentReferenceDoc struct {
@@ -323,6 +330,9 @@ func attachmentSessionToDoc(s *AttachmentUploadSession) attachmentSessionDoc {
 		ExpiresAt:                  s.ExpiresAt,
 		State:                      s.State,
 		CiphertextLength:           s.CiphertextLength,
+		ProviderUploadID:           s.ProviderUploadID,
+		ChecksumAlgorithm:          s.ChecksumAlgorithm,
+		CiphertextChecksum:         s.CiphertextChecksum,
 		CreatedAt:                  s.CreatedAt,
 		UpdatedAt:                  s.UpdatedAt,
 	}
@@ -342,6 +352,9 @@ func docToAttachmentSession(d *attachmentSessionDoc) *AttachmentUploadSession {
 		ExpiresAt:                  d.ExpiresAt,
 		State:                      d.State,
 		CiphertextLength:           d.CiphertextLength,
+		ProviderUploadID:           d.ProviderUploadID,
+		ChecksumAlgorithm:          d.ChecksumAlgorithm,
+		CiphertextChecksum:         d.CiphertextChecksum,
 		CreatedAt:                  d.CreatedAt,
 		UpdatedAt:                  d.UpdatedAt,
 	}

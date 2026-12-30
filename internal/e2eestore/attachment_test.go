@@ -45,6 +45,12 @@ var reviewedAttachmentFields = map[string][]string{
 		"PartSize", "MaxParts",
 		"StoragePolicy", "RequestedStorageTTLSeconds", "StorageExpiresAt", "ExpiresAt",
 		"State", "CiphertextLength", "CreatedAt", "UpdatedAt",
+		// Reviewed 2026-12-30 (T10.2): the provider upload id an abort has to
+		// name, and the transport check of the CIPHERTEXT. None of them is an
+		// attachment key, an original file name, an original MIME type, a
+		// plaintext hash or a media property, and the checksum is never used
+		// for deduplication.
+		"ProviderUploadID", "ChecksumAlgorithm", "CiphertextChecksum",
 	},
 	"AttachmentReference": {
 		"ObjectID", "Kind", "ConversationID", "Seq", "UserID", "HolderID", "CreatedAt",

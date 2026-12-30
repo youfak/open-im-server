@@ -14,7 +14,7 @@ func init() {
 		OpenIMMsgTransferCfgFileName, OpenIMPushCfgFileName, OpenIMRPCAuthCfgFileName,
 		OpenIMRPCConversationCfgFileName, OpenIMRPCFriendCfgFileName, OpenIMRPCGroupCfgFileName,
 		OpenIMRPCMsgCfgFileName, OpenIMRPCThirdCfgFileName, OpenIMRPCUserCfgFileName,
-		OpenIMRPCE2EECfgFileName, DiscoveryConfigFilename,
+		OpenIMRPCE2EECfgFileName, OpenIMRPCAttachmentCfgFileName, DiscoveryConfigFilename,
 	}
 
 	for _, fileName := range fileNames {

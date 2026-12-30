@@ -194,8 +194,20 @@ type AttachmentUploadSession struct {
 	State AttachmentUploadState
 	// CiphertextLength is only known once the upload completes.
 	CiphertextLength int64
-	CreatedAt        int64
-	UpdatedAt        int64
+
+	// ProviderUploadID is the upload identifier of the object storage. An abort
+	// has to name it, and it must survive a restart, so it is persisted here
+	// instead of being encoded into an opaque identifier.
+	ProviderUploadID string
+	// ChecksumAlgorithm and CiphertextChecksum are the transport check the
+	// client declared at initiation. They are compared at completion and are
+	// NEVER used for deduplication: deduplicating on a hash would expose that
+	// two users hold the same file.
+	ChecksumAlgorithm  string
+	CiphertextChecksum []byte
+
+	CreatedAt int64
+	UpdatedAt int64
 }
 
 // AttachmentReferenceKind separates the kinds of reference that must never be
