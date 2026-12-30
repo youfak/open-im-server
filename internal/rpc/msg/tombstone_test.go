@@ -106,7 +106,7 @@ func TestFilterHiddenLastDropsADeletedSummary(t *testing.T) {
 	if _, err := m.recordDeletion(ctx, "c1", "u1", lifecycle.ScopeForEveryone, lifecycle.ReasonUserDeleted, []int64{5}, "op1"); err != nil {
 		t.Fatalf("record: %v", err)
 	}
-	out, err := m.filterHiddenLast(ctx, "u1", map[string]*sdkws.MsgData{
+	out, err := m.filterHiddenLast(ctx, nil, "u1", map[string]*sdkws.MsgData{
 		"c1": msgData(5),
 		"c2": msgData(7),
 	})

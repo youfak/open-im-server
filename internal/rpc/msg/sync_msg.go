@@ -271,7 +271,7 @@ func (m *msgServer) GetLastMessage(ctx context.Context, req *msg.GetLastMessageR
 	if err != nil {
 		return nil, err
 	}
-	msgs, err = m.filterHiddenLast(ctx, req.UserID, msgs)
+	msgs, err = m.filterHiddenLast(ctx, m.messageSource(), req.UserID, msgs)
 	if err != nil {
 		return nil, err
 	}

@@ -22,6 +22,7 @@ import (
 
 	"github.com/openimsdk/open-im-server/v3/internal/lifecycle"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/servererrs"
+	"github.com/openimsdk/protocol/constant"
 	"github.com/openimsdk/protocol/sdkws"
 	"github.com/openimsdk/tools/utils/timeutil"
 )
@@ -157,11 +158,40 @@ func (m *msgServer) filterHidden(ctx context.Context, conversationID string, use
 	return out, nil
 }
 
-// filterHiddenLast drops the conversation summaries a tombstone hides from
-// userID. A conversation whose last message is deleted is reported without
-// a summary; recomputing the previous visible message is not implemented
-// yet, and showing the deleted one is never acceptable.
-func (m *msgServer) filterHiddenLast(ctx context.Context, userID string, msgs map[string]*sdkws.MsgData) (map[string]*sdkws.MsgData, error) {
+// lastMessageSource is the part of the message database the summary fallback
+// reads from. It is kept narrow so the fallback can be tested without a
+// database.
+type lastMessageSource interface {
+	GetMessageBySeqs(ctx context.Context, conversationID string, userID string, seqs []int64) ([]*sdkws.MsgData, error)
+}
+
+const (
+	// lastMessageLookbackBatch is how many earlier sequences are read at once.
+	lastMessageLookbackBatch = 100
+	// lastMessageLookbackLimit bounds how far back a summary is recomputed.
+	// Beyond it the summary is omitted: showing a deleted message is never
+	// acceptable, and an unbounded scan is not.
+	lastMessageLookbackLimit = 1000
+)
+
+// messageSource returns the source the summary fallback reads from, or nil
+// when the server has no message database.
+func (m *msgServer) messageSource() lastMessageSource {
+	if m.MsgDatabase == nil {
+		return nil
+	}
+	source, _ := m.MsgDatabase.(lastMessageSource)
+	return source
+}
+
+// filterHiddenLast returns the conversation summaries userID may see.
+//
+// A conversation whose newest message is deleted falls back to the newest
+// message that is still visible (AGENTS.md section 39: deletion must
+// recompute the last visible message). When no visible message remains the
+// conversation is reported without a summary, because showing the deleted
+// one is never acceptable.
+func (m *msgServer) filterHiddenLast(ctx context.Context, source lastMessageSource, userID string, msgs map[string]*sdkws.MsgData) (map[string]*sdkws.MsgData, error) {
 	if len(msgs) == 0 {
 		return msgs, nil
 	}
@@ -176,7 +206,64 @@ func (m *msgServer) filterHiddenLast(ctx context.Context, userID string, msgs ma
 		}
 		if len(filtered) == 1 {
 			out[conversationID] = msg
+			continue
+		}
+		previous, err := m.lastVisibleBefore(ctx, source, conversationID, userID, msg.Seq)
+		if err != nil {
+			return nil, err
+		}
+		if previous != nil {
+			out[conversationID] = previous
 		}
 	}
 	return out, nil
+}
+
+// lastVisibleBefore returns the newest message below beforeSeq that is still
+// visible to userID, or nil when there is none within the bound.
+func (m *msgServer) lastVisibleBefore(ctx context.Context, source lastMessageSource, conversationID string, userID string, beforeSeq int64) (*sdkws.MsgData, error) {
+	if source == nil {
+		// Without a source the previous message cannot be recomputed, so the
+		// summary is dropped rather than guessed.
+		return nil, nil
+	}
+	scanned := 0
+	for next := beforeSeq - 1; next >= 1 && scanned < lastMessageLookbackLimit; {
+		batch := make([]int64, 0, lastMessageLookbackBatch)
+		for seq := next; seq >= 1 && len(batch) < lastMessageLookbackBatch; seq-- {
+			batch = append(batch, seq)
+		}
+		if len(batch) == 0 {
+			break
+		}
+		scanned += len(batch)
+		next = batch[len(batch)-1] - 1
+		msgs, err := source.GetMessageBySeqs(ctx, conversationID, userID, batch)
+		if err != nil {
+			return nil, err
+		}
+		candidates := make([]*sdkws.MsgData, 0, len(msgs))
+		for _, candidate := range msgs {
+			if candidate == nil || candidate.Status == constant.MsgStatusHasDeleted {
+				// A placeholder means the message is not stored any more.
+				continue
+			}
+			candidates = append(candidates, candidate)
+		}
+		visible, err := m.filterHidden(ctx, conversationID, userID, candidates)
+		if err != nil {
+			return nil, err
+		}
+		if len(visible) == 0 {
+			continue
+		}
+		newest := visible[0]
+		for _, candidate := range visible {
+			if candidate.Seq > newest.Seq {
+				newest = candidate
+			}
+		}
+		return newest, nil
+	}
+	return nil, nil
 }
