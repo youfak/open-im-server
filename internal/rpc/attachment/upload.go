@@ -397,6 +397,10 @@ func (s *attachmentServer) CompleteE2EEUpload(
 		return nil, err
 	}
 
+	// The object is durable now, so its capacity is accounted. A failure here
+	// is reported and never undoes the upload.
+	s.recordAddedUsage(ctx, object.ObjectID, object.OwnerUserID, info.Size, now)
+
 	return &pbattachment.CompleteE2EEUploadResp{
 		ObjectID:              object.ObjectID,
 		CiphertextLength:      info.Size,

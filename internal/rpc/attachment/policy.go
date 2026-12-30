@@ -93,7 +93,36 @@ func clampStorageTTL(
 	}
 	return lifecycle.ClampStorageLifetime(
 		lifecycle.StorageLifetimeRequest{Policy: policy, RequestedTTL: requested},
-		lifecycle.DeploymentPolicy{DefaultTTL: cfg.DefaultStorageTTL, MaxTTL: cfg.MaxStorageTTL},
+		deploymentPolicy(cfg),
 		nil,
 	)
+}
+
+// storageTiers converts the configured tiers into the policy-layer type.
+//
+// It returns nil for an empty list, which is what the policy layer reads as
+// "this deployment declares no tiers".
+func storageTiers(cfg config.Attachment) []lifecycle.StorageTier {
+	if len(cfg.StorageTiers) == 0 {
+		return nil
+	}
+	out := make([]lifecycle.StorageTier, 0, len(cfg.StorageTiers))
+	for _, tier := range cfg.StorageTiers {
+		out = append(out, lifecycle.StorageTier{Name: tier.Name, TTL: tier.TTL})
+	}
+	return out
+}
+
+// deploymentPolicy is the deployment policy the RPC applies.
+//
+// The rule itself stays in the lifecycle domain: this only carries the
+// configuration into it, so the RPC, the collector and the lifecycle manager
+// can never disagree about what a deployment allows.
+func deploymentPolicy(cfg config.Attachment) lifecycle.DeploymentPolicy {
+	return lifecycle.DeploymentPolicy{
+		DefaultTTL:  cfg.DefaultStorageTTL,
+		MaxTTL:      cfg.MaxStorageTTL,
+		Tiers:       storageTiers(cfg),
+		AllowCustom: cfg.AllowCustomLifetime,
+	}
 }

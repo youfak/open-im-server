@@ -230,6 +230,18 @@ type AttachmentGCProvider struct {
 	Region          string `yaml:"region"`
 }
 
+// AttachmentStorageTier is one configured preset of the SERVER STORAGE
+// lifetime.
+//
+// A tier name is never an authority: the server answers with the authoritative
+// deadline. An invalid list (a tier without a name, a duplicate name or a
+// negative lifetime) makes an enabled deployment refuse to start.
+type AttachmentStorageTier struct {
+	Name string `yaml:"name"`
+	// TTL is the server storage lifetime of the tier. Zero means permanent.
+	TTL time.Duration `yaml:"ttl"`
+}
+
 // AttachmentGCStorage is the collector's view of the object storage.
 //
 // It is deliberately part of the attachment configuration and not of the cron
@@ -543,6 +555,18 @@ type Attachment struct {
 	// shares with the key service, and it is never switched off: a zero value
 	// uses the reviewed default instead of meaning "unlimited".
 	MaxConcurrent int `yaml:"maxConcurrent"`
+
+	// StorageTiers are the configured presets of the SERVER STORAGE lifetime.
+	//
+	// The protocol deliberately does not hard-code them, so a deployment can
+	// add or remove one without a protocol change. An empty list accepts any
+	// positive fixed lifetime, which is what a deployment that declares no
+	// tiers gets. A non-empty list with AllowCustomLifetime false refuses a
+	// fixed lifetime that is not one of the tiers instead of silently
+	// replacing it with another lifetime.
+	StorageTiers []AttachmentStorageTier `yaml:"storageTiers"`
+	// AllowCustomLifetime accepts a fixed lifetime that is not a tier.
+	AllowCustomLifetime bool `yaml:"allowCustomLifetime"`
 }
 
 func (a *Attachment) GetConfigFileName() string {

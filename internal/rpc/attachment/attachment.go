@@ -201,6 +201,11 @@ func start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegist
 		if cfg.RpcConfig.DefaultStorageTTL <= 0 {
 			return errs.New("attachment is enabled but defaultStorageTTL is not positive; refusing to start").Wrap()
 		}
+		// A tier list that cannot be resolved must never be applied: the
+		// deployment would silently accept or reject lifetimes by accident.
+		if err := lifecycle.ValidateTiers(storageTiers(cfg.RpcConfig)); err != nil {
+			return errs.WrapMsg(err, "attachment is enabled but the configured storage tiers are invalid; refusing to start")
+		}
 		if cfg.RpcConfig.UploadSessionTTL <= 0 {
 			return errs.New("attachment is enabled but uploadSessionTTL is not positive; refusing to start").Wrap()
 		}

@@ -90,6 +90,23 @@ maxCiphertextLength: 1073741824
 # Bounds the number of transfer parts of one upload.
 maxParts: 10000
 
+# The configured presets of the SERVER STORAGE lifetime.
+#
+# The protocol does not hard-code them, so a deployment can add or remove one
+# without a protocol change. An empty list accepts any positive fixed lifetime.
+# A non-empty list with `allowCustomLifetime: false` refuses a fixed lifetime
+# that is not one of the tiers instead of silently replacing it with another
+# lifetime. An invalid list (no name, duplicate name, negative lifetime) makes
+# an enabled deployment refuse to start.
+storageTiers: []
+#  - name: "1h"
+#    ttl: 1h
+#  - name: "7d"
+#    ttl: 168h
+#  - name: "permanent"
+#    ttl: 0s
+allowCustomLifetime: false
+
 # How many attachment calls may be in flight at once.
 #
 # The attachment domain shares its process with the key service, and its calls
