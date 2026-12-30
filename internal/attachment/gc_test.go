@@ -204,6 +204,13 @@ func (f *fakeProvider) ListMultipartUploads(ctx context.Context, prefix string) 
 	return out, nil
 }
 
+func (f *fakeProvider) ListObjects(ctx context.Context, prefix string, visit func(objstore.ObjectSummary) error) error {
+	if !f.caps[objstore.CapabilityListObjects] {
+		return capUnsupported(objstore.CapabilityListObjects)
+	}
+	return nil
+}
+
 func (f *fakeProvider) ObjectLockBlocksDelete(ctx context.Context, key string) (bool, error) {
 	if !f.caps[objstore.CapabilityObjectLockDetection] {
 		return false, capUnsupported(objstore.CapabilityObjectLockDetection)

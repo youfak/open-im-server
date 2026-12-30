@@ -41,6 +41,13 @@ func (f *fakeLifecycle) ListMultipartUploads(context.Context, string) ([]objstor
 	return nil, nil
 }
 
+func (f *fakeLifecycle) ListObjects(_ context.Context, _ string, _ func(objstore.ObjectSummary) error) error {
+	if !f.caps[objstore.CapabilityListObjects] {
+		return objstore.ErrUnsupported
+	}
+	return nil
+}
+
 func (f *fakeLifecycle) ObjectLockBlocksDelete(context.Context, string) (bool, error) {
 	return false, nil
 }

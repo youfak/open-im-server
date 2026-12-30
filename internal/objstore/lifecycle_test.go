@@ -112,6 +112,7 @@ func TestAdapterReportsOnlyWhatTheUpstreamInterfaceCanDo(t *testing.T) {
 		CapabilityObjectLifecycle,
 		CapabilityObjectLockDetection,
 		CapabilityDeleteVerification,
+		CapabilityListObjects,
 	} {
 		if caps[c] {
 			t.Errorf("capability %q must be reported as absent until a provider implements it", c)
@@ -141,6 +142,9 @@ func TestAdapterRefusesEveryOperationItCannotPerform(t *testing.T) {
 	}
 	if err := a.VerifyDeleted(ctx, "k"); !errors.Is(err, ErrUnsupported) {
 		t.Errorf("VerifyDeleted must be refused, got %v", err)
+	}
+	if err := a.ListObjects(ctx, "p", func(ObjectSummary) error { return nil }); !errors.Is(err, ErrUnsupported) {
+		t.Errorf("ListObjects must be refused, got %v", err)
 	}
 
 	// A refused operation must never reach the provider.
@@ -189,8 +193,8 @@ func TestAPlainDeleteIsNeverACompleteReclamation(t *testing.T) {
 func TestMissingCapabilitiesIsCompleteAndStablyOrdered(t *testing.T) {
 	a := NewAdapter(&recordingClient{})
 	missing := MissingCapabilities(a)
-	if len(missing) != 7 {
-		t.Fatalf("seven capabilities are absent today, got %d: %v", len(missing), missing)
+	if len(missing) != 8 {
+		t.Fatalf("eight capabilities are absent today, got %d: %v", len(missing), missing)
 	}
 	for i := 1; i < len(missing); i++ {
 		if missing[i-1] >= missing[i] {
@@ -210,7 +214,7 @@ func TestCapabilitySetIsClosedAndUnique(t *testing.T) {
 		}
 		seen[c] = true
 	}
-	if len(AllCapabilities) != 9 {
-		t.Fatalf("the reviewed capability set has nine members, got %d", len(AllCapabilities))
+	if len(AllCapabilities) != 10 {
+		t.Fatalf("the reviewed capability set has ten members, got %d", len(AllCapabilities))
 	}
 }

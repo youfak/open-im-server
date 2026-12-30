@@ -55,6 +55,7 @@ const (
 	CapabilityObjectLifecycle      Capability = "object_lifecycle"
 	CapabilityObjectLockDetection  Capability = "object_lock_detection"
 	CapabilityDeleteVerification   Capability = "delete_verification"
+	CapabilityListObjects          Capability = "list_objects"
 )
 
 // AllCapabilities is the complete reviewed capability set.
@@ -68,6 +69,7 @@ var AllCapabilities = []Capability{
 	CapabilityObjectLifecycle,
 	CapabilityObjectLockDetection,
 	CapabilityDeleteVerification,
+	CapabilityListObjects,
 }
 
 // ObjectVersion is one stored version of an object.
@@ -84,6 +86,17 @@ type ObjectVersion struct {
 type MultipartUpload struct {
 	Key      string
 	UploadID string
+}
+
+// ObjectSummary is one CURRENT object of a bucket listing.
+//
+// It carries no name, no content type and no user metadata: an end-to-end
+// encrypted attachment object is opaque ciphertext, and a listing must never
+// become a source of file metadata. Historical versions are not part of it; a
+// caller that needs them must ask for one key.
+type ObjectSummary struct {
+	Key  string
+	Size int64
 }
 
 // Lifecycle is the surface the attachment garbage collector needs.
@@ -125,6 +138,14 @@ type Lifecycle interface {
 	// ListMultipartUploads returns the unfinished uploads under a prefix, so an
 	// abandoned upload can be discovered and reclaimed.
 	ListMultipartUploads(ctx context.Context, prefix string) ([]MultipartUpload, error)
+
+	// ListObjects visits every current object under a prefix.
+	//
+	// It visits instead of returning a slice on purpose: a bucket can hold far
+	// more objects than fit in memory, and a silently truncated listing would
+	// make a reconciliation look complete when it is not. Historical versions
+	// and delete markers are NOT included.
+	ListObjects(ctx context.Context, prefix string, visit func(ObjectSummary) error) error
 
 	// ObjectLockBlocksDelete reports whether a retention lock prevents the
 	// deletion. A blocked deletion must surface as a blocked state, never as a
@@ -171,6 +192,7 @@ func (a *Adapter) Capabilities() map[Capability]bool {
 		CapabilityObjectLifecycle:      false,
 		CapabilityObjectLockDetection:  false,
 		CapabilityDeleteVerification:   false,
+		CapabilityListObjects:          false,
 	}
 }
 
@@ -202,6 +224,10 @@ func (a *Adapter) ListObjectVersions(ctx context.Context, key string) ([]ObjectV
 
 func (a *Adapter) ListMultipartUploads(ctx context.Context, prefix string) ([]MultipartUpload, error) {
 	return nil, unsupported(CapabilityListMultipartUploads)
+}
+
+func (a *Adapter) ListObjects(ctx context.Context, prefix string, visit func(ObjectSummary) error) error {
+	return unsupported(CapabilityListObjects)
 }
 
 func (a *Adapter) ObjectLockBlocksDelete(ctx context.Context, key string) (bool, error) {

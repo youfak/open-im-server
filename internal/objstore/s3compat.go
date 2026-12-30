@@ -140,6 +140,7 @@ func (s *S3Compatible) Capabilities() map[Capability]bool {
 		CapabilityObjectLifecycle:      false,
 		CapabilityObjectLockDetection:  true,
 		CapabilityDeleteVerification:   true,
+		CapabilityListObjects:          true,
 	}
 }
 
@@ -232,6 +233,30 @@ func (s *S3Compatible) ListMultipartUploads(ctx context.Context, prefix string) 
 		out = append(out, MultipartUpload{Key: info.Key, UploadID: info.UploadID})
 	}
 	return out, nil
+}
+
+// ListObjects visits every current object under a prefix.
+//
+// It lists the current objects only: a versioned bucket keeps historical
+// versions this listing does not report, and a delete marker hides a key from
+// it. A caller that must account for every stored byte has to ask for the
+// versions of one key as well.
+func (s *S3Compatible) ListObjects(ctx context.Context, prefix string, visit func(ObjectSummary) error) error {
+	if visit == nil {
+		return errors.New("objstore: a listing needs a visitor")
+	}
+	for info := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{
+		Prefix:    prefix,
+		Recursive: true,
+	}) {
+		if info.Err != nil {
+			return fmt.Errorf("objstore: list objects under %s: %w", prefix, info.Err)
+		}
+		if err := visit(ObjectSummary{Key: info.Key, Size: info.Size}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ObjectLockBlocksDelete reports whether a retention lock or a legal hold
