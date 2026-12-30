@@ -19,6 +19,7 @@ import (
 
 	"google.golang.org/grpc"
 
+	"github.com/openimsdk/open-im-server/v3/internal/lifecycle"
 	"github.com/openimsdk/open-im-server/v3/pkg/dbbuild"
 	"github.com/openimsdk/open-im-server/v3/pkg/mqbuild"
 	"github.com/openimsdk/open-im-server/v3/pkg/rpcli"
@@ -72,6 +73,10 @@ type msgServer struct {
 	conversationClient     *rpcli.ConversationClient
 	lock                   cache.Lock
 	StreamMsgDatabase      controller.StreamMsgDatabase
+	// tombstones is the deletion evidence. It must be present: a server that
+	// cannot read it must refuse deletions and must not serve messages it
+	// cannot check.
+	tombstones lifecycle.Store
 
 	adminUserIDs []string
 }
@@ -132,6 +137,12 @@ func Start(ctx context.Context, config *Config, client discovery.SvcDiscoveryReg
 	}
 	conversationClient := rpcli.NewConversationClient(conversationConn)
 	msgDatabase := controller.NewCommonMsgDatabase(msgDocModel, msgModel, seqUserCache, seqConversationCache, redisProducer)
+	// Fail closed at start up: without the deletion ledger the service must
+	// not run at all, because it could neither record a deletion nor hide one.
+	tombstones, err := lifecycle.NewMongoStore(mgocli.GetDB())
+	if err != nil {
+		return err
+	}
 	s := &msgServer{
 		MsgDatabase:            msgDatabase,
 		RegisterCenter:         client,
@@ -144,6 +155,7 @@ func Start(ctx context.Context, config *Config, client discovery.SvcDiscoveryReg
 		conversationClient:     conversationClient,
 		lock:                   redis.NewLock(rdb),
 		StreamMsgDatabase:      controller.NewStreamMsgDatabase(redis.NewStreamMsg(rdb)),
+		tombstones:             tombstones,
 		adminUserIDs:           config.Share.IMAdminUser.UserIDs,
 	}
 

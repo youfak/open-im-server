@@ -48,6 +48,12 @@ func (m *msgServer) PullMessageBySeqs(ctx context.Context, req *sdkws.PullMessag
 				log.ZWarn(ctx, "GetMsgBySeqsRange error", err, "conversationID", seq.ConversationID, "seq", seq)
 				continue
 			}
+			// A deleted message must never be served again, whatever the storage
+			// layer still holds.
+			msgs, err = m.filterHidden(ctx, seq.ConversationID, req.UserID, msgs)
+			if err != nil {
+				return nil, err
+			}
 			var isEnd bool
 			switch req.Order {
 			case sdkws.PullOrder_PullOrderAsc:
@@ -70,6 +76,10 @@ func (m *msgServer) PullMessageBySeqs(ctx context.Context, req *sdkws.PullMessag
 				log.ZWarn(ctx, "GetMsgBySeqs error", err, "conversationID", seq.ConversationID, "seq", seq)
 
 				continue
+			}
+			notificationMsgs, err = m.filterHidden(ctx, seq.ConversationID, req.UserID, notificationMsgs)
+			if err != nil {
+				return nil, err
 			}
 			var isEnd bool
 			switch req.Order {
@@ -96,6 +106,10 @@ func (m *msgServer) GetSeqMessage(ctx context.Context, req *msg.GetSeqMessageReq
 	}
 	for _, conv := range req.Conversations {
 		isEnd, endSeq, msgs, err := m.MsgDatabase.GetMessagesBySeqWithBounds(ctx, req.UserID, conv.ConversationID, conv.Seqs, req.GetOrder())
+		if err != nil {
+			return nil, err
+		}
+		msgs, err = m.filterHidden(ctx, conv.ConversationID, req.UserID, msgs)
 		if err != nil {
 			return nil, err
 		}
@@ -254,6 +268,10 @@ func (m *msgServer) GetServerTime(ctx context.Context, _ *msg.GetServerTimeReq) 
 
 func (m *msgServer) GetLastMessage(ctx context.Context, req *msg.GetLastMessageReq) (*msg.GetLastMessageResp, error) {
 	msgs, err := m.MsgDatabase.GetLastMessage(ctx, req.ConversationIDs, req.UserID)
+	if err != nil {
+		return nil, err
+	}
+	msgs, err = m.filterHiddenLast(ctx, req.UserID, msgs)
 	if err != nil {
 		return nil, err
 	}

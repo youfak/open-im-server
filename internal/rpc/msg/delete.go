@@ -96,6 +96,12 @@ func (m *msgServer) DeleteMsgs(ctx context.Context, req *msg.DeleteMsgsReq) (*ms
 	if err := m.authorizeDelete(ctx, conv, req.UserID, scope, req.Seqs); err != nil {
 		return nil, err
 	}
+	// The deletion evidence must exist before anything is removed: a message
+	// without a tombstone can come back from an old snapshot, an old cache, an
+	// old push or a restored backup. A refusal here writes nothing at all.
+	if _, err := m.recordDeletion(ctx, req.ConversationID, req.UserID, scope, lifecycle.ReasonUserDeleted, req.Seqs, req.OperationID); err != nil {
+		return nil, err
+	}
 	if isSyncOther {
 		if err := m.MsgDatabase.DeleteMsgsPhysicalBySeqs(ctx, req.ConversationID, req.Seqs); err != nil {
 			return nil, err
