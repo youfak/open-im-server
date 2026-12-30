@@ -28,6 +28,12 @@ type Config struct {
 	// MongoConfig is only needed by the attachment collector, which reads the
 	// persisted delete tasks and the authoritative references.
 	MongoConfig config.Mongo
+	// AttachmentConfig carries the attachment domain's storage configuration.
+	//
+	// The collector reads its endpoints and credentials from there, next to the
+	// upload and download credential, so that the engine and bucket names the
+	// two sides use can never drift apart (ADR 0010 constraint 4).
+	AttachmentConfig config.Attachment
 }
 
 func Start(ctx context.Context, conf *Config, client discovery.SvcDiscoveryRegistry, service grpc.ServiceRegistrar) error {

@@ -23,6 +23,7 @@ import (
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/startrpc"
 	"github.com/openimsdk/open-im-server/v3/version"
+	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/system/program"
 )
 
@@ -57,6 +58,22 @@ func (a *CronTaskCmd) Exec() error {
 
 func (a *CronTaskCmd) runE() error {
 	var prometheus config.Prometheus
+	// The collector's endpoints and credentials live in the attachment domain's
+	// own configuration file, so that the uploader and the collector cannot
+	// drift apart. It is loaded only when the collector is enabled: a
+	// deployment that never enabled it must not start failing because a file it
+	// does not use is missing, and a deployment that enabled it must not run
+	// without it.
+	if a.cronTaskConfig.CronTask.AttachmentGC.Enable {
+		if err := config.Load(
+			a.ConfigPath(),
+			config.OpenIMRPCAttachmentCfgFileName,
+			config.EnvPrefixMap[config.OpenIMRPCAttachmentCfgFileName],
+			&a.cronTaskConfig.AttachmentConfig,
+		); err != nil {
+			return errs.WrapMsg(err, "the attachment collector is enabled but its storage configuration could not be loaded")
+		}
+	}
 	return startrpc.Start(
 		a.ctx, &a.cronTaskConfig.Discovery,
 		nil,

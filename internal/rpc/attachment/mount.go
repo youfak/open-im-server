@@ -18,6 +18,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
 	pbattachment "github.com/openimsdk/protocol/attachment"
 	"github.com/openimsdk/tools/discovery"
 	"github.com/openimsdk/tools/errs"
@@ -47,13 +48,26 @@ const defaultCallTimeout = 30 * time.Second
 type isolatedServer struct {
 	*attachmentServer
 	timeout time.Duration
+	budget  *domainBudget
 }
 
-func newIsolatedServer(inner *attachmentServer, timeout time.Duration) *isolatedServer {
+// resolveCallTimeout returns the bound of one attachment call.
+func resolveCallTimeout(timeout time.Duration) time.Duration {
 	if timeout <= 0 {
-		timeout = defaultCallTimeout
+		return defaultCallTimeout
 	}
-	return &isolatedServer{attachmentServer: inner, timeout: timeout}
+	return timeout
+}
+
+func newIsolatedServer(inner *attachmentServer, timeout time.Duration, budget *domainBudget) *isolatedServer {
+	if budget == nil {
+		budget = newDomainBudget(config.Attachment{})
+	}
+	return &isolatedServer{
+		attachmentServer: inner,
+		timeout:          resolveCallTimeout(timeout),
+		budget:           budget,
+	}
 }
 
 func (s *isolatedServer) guard(ctx context.Context, method string, call func(context.Context) error) (err error) {
@@ -63,6 +77,13 @@ func (s *isolatedServer) guard(ctx context.Context, method string, call func(con
 			err = errs.New("attachment: the request failed unexpectedly").Wrap()
 		}
 	}()
+	// The domain's own budget comes before anything else: a call that is
+	// refused here must not reach the object storage at all.
+	release, err := s.budget.acquire()
+	if err != nil {
+		return err
+	}
+	defer release()
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	return call(ctx)
@@ -170,6 +191,6 @@ func Mount(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegist
 		log.ZError(ctx, "attachment mount failed; the attachment domain is NOT registered and the process keeps serving its other domains", err)
 		return false
 	}
-	log.ZInfo(ctx, "attachment rpc mounted", "callTimeout", newIsolatedServer(nil, cfg.RpcConfig.CallTimeout).timeout)
+	log.ZInfo(ctx, "attachment rpc mounted", "callTimeout", resolveCallTimeout(cfg.RpcConfig.CallTimeout))
 	return true
 }

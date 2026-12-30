@@ -235,7 +235,7 @@ func start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegist
 	}
 	var impl pbattachment.AttachmentServiceServer = srv
 	if isolated {
-		impl = newIsolatedServer(srv, cfg.RpcConfig.CallTimeout)
+		impl = newIsolatedServer(srv, cfg.RpcConfig.CallTimeout, newDomainBudget(cfg.RpcConfig))
 	}
 	pbattachment.RegisterAttachmentServiceServer(server, impl)
 

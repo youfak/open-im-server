@@ -116,7 +116,7 @@ func TestMountRefusesANilConfiguration(t *testing.T) {
 }
 
 func TestGuardedCallRecoversFromAPanic(t *testing.T) {
-	s := newIsolatedServer(nil, time.Second)
+	s := newIsolatedServer(nil, time.Second, nil)
 	err := s.guard(context.Background(), "Test", func(context.Context) error {
 		panic("the object storage exploded")
 	})
@@ -128,7 +128,7 @@ func TestGuardedCallRecoversFromAPanic(t *testing.T) {
 // A provider that stalls must not hold the request, and therefore the
 // goroutine, for as long as it stalls.
 func TestGuardedCallIsBounded(t *testing.T) {
-	s := newIsolatedServer(nil, 20*time.Millisecond)
+	s := newIsolatedServer(nil, 20*time.Millisecond, nil)
 	start := time.Now()
 	err := s.guard(context.Background(), "Test", func(ctx context.Context) error {
 		<-ctx.Done()
@@ -146,16 +146,16 @@ func TestGuardedCallIsBounded(t *testing.T) {
 }
 
 func TestGuardedCallUsesTheReviewedDefaultTimeout(t *testing.T) {
-	if got := newIsolatedServer(nil, 0).timeout; got != defaultCallTimeout {
+	if got := newIsolatedServer(nil, 0, nil).timeout; got != defaultCallTimeout {
 		t.Fatalf("a zero timeout must fall back to %v, got %v", defaultCallTimeout, got)
 	}
-	if got := newIsolatedServer(nil, time.Minute).timeout; got != time.Minute {
+	if got := newIsolatedServer(nil, time.Minute, nil).timeout; got != time.Minute {
 		t.Fatalf("a configured timeout must be kept, got %v", got)
 	}
 }
 
 func TestGuardedCallPassesTheErrorThrough(t *testing.T) {
-	s := newIsolatedServer(nil, time.Second)
+	s := newIsolatedServer(nil, time.Second, nil)
 	want := errors.New("refused")
 	if got := s.guard(context.Background(), "Test", func(context.Context) error { return want }); !errors.Is(got, want) {
 		t.Fatalf("the guard must not swallow the error: got %v", got)

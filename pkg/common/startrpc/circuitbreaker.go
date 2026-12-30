@@ -33,14 +33,18 @@ func NewCircuitBreaker(config *CircuitBreaker) circuitbreaker.CircuitBreaker {
 	)
 }
 
-func UnaryCircuitBreakerInterceptor(breaker circuitbreaker.CircuitBreaker) grpc.ServerOption {
-	if breaker == nil {
-		return grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+// unaryCircuitBreaker is the interceptor UnaryCircuitBreakerInterceptor
+// installs.
+func unaryCircuitBreaker(breaker circuitbreaker.CircuitBreaker) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+		if breaker == nil {
 			return handler(ctx, req)
-		})
-	}
-
-	return grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+		}
+		// A domain that enforces its own budget must neither trip the breaker
+		// of the domains it shares this process with, nor be tripped by them.
+		if sharedBudgetExempt(info.FullMethod) {
+			return handler(ctx, req)
+		}
 		if err := breaker.Allow(); err != nil {
 			log.ZWarn(ctx, "rpc circuit breaker open", err, "method", info.FullMethod)
 			return nil, status.Error(codes.Unavailable, "service unavailable due to circuit breaker")
@@ -67,17 +71,25 @@ func UnaryCircuitBreakerInterceptor(breaker circuitbreaker.CircuitBreaker) grpc.
 
 		return resp, err
 
-	})
+	}
 }
 
-func StreamCircuitBreakerInterceptor(breaker circuitbreaker.CircuitBreaker) grpc.ServerOption {
-	if breaker == nil {
-		return grpc.ChainStreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-			return handler(srv, ss)
-		})
-	}
+func UnaryCircuitBreakerInterceptor(breaker circuitbreaker.CircuitBreaker) grpc.ServerOption {
+	return grpc.ChainUnaryInterceptor(unaryCircuitBreaker(breaker))
+}
 
-	return grpc.ChainStreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+// streamCircuitBreaker is the interceptor StreamCircuitBreakerInterceptor
+// installs.
+func streamCircuitBreaker(breaker circuitbreaker.CircuitBreaker) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if breaker == nil {
+			return handler(srv, ss)
+		}
+		// A domain that enforces its own budget must neither trip the breaker
+		// of the domains it shares this process with, nor be tripped by them.
+		if sharedBudgetExempt(info.FullMethod) {
+			return handler(srv, ss)
+		}
 		if err := breaker.Allow(); err != nil {
 			log.ZWarn(ss.Context(), "rpc circuit breaker open", err, "method", info.FullMethod)
 			return status.Error(codes.Unavailable, "service unavailable due to circuit breaker")
@@ -103,5 +115,9 @@ func StreamCircuitBreakerInterceptor(breaker circuitbreaker.CircuitBreaker) grpc
 		}
 
 		return err
-	})
+	}
+}
+
+func StreamCircuitBreakerInterceptor(breaker circuitbreaker.CircuitBreaker) grpc.ServerOption {
+	return grpc.ChainStreamInterceptor(streamCircuitBreaker(breaker))
 }

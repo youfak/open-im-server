@@ -50,8 +50,8 @@ objectKeyPrefix: "e2ee/"
 # It reuses the deployment's MinIO configuration shape and adapter, but it must
 # be a SEPARATE credential set: the legacy plaintext upload path must not share
 # one identity with the encrypted attachment path, and the garbage collector
-# keeps a third credential set in openim-crontask.yml, because a collector needs
-# to delete while an uploader must not be able to.
+# keeps a third credential set in `gc` below, because a collector needs to
+# delete while an uploader must not be able to.
 #
 # An empty bucket or credential leaves the domain unmounted.
 minio:
@@ -89,3 +89,40 @@ maxCiphertextLength: 1073741824
 
 # Bounds the number of transfer parts of one upload.
 maxParts: 10000
+
+# How many attachment calls may be in flight at once.
+#
+# The attachment domain shares its process with the key service, and its calls
+# are no longer counted by the process-wide rate limiter and circuit breaker
+# (it enforces a budget of its own). This ceiling is therefore never switched
+# off: 0 uses the reviewed default of 64, it does not mean "unlimited".
+maxConcurrent: 64
+
+# Object storage of the GARBAGE COLLECTOR.
+#
+# It lives in THIS file, next to the upload and download credential, on purpose:
+# the collector looks a provider up by the engine name and the bucket recorded
+# on an object, and those are written by the upload path above. Two
+# configuration files would let the two sides drift apart, and a drifted name
+# makes a historical object unreclaimable.
+#
+# The credential set must be a different one from `minio` above: an uploader
+# must not be able to delete and a collector must not be able to upload. The
+# collector refuses to register when it finds the same credential, when no
+# entry covers the current upload storage while uploads are enabled, or when no
+# entry can prove a complete physical deletion.
+#
+# The engine of the current upload path is "minio". Keep at least one entry
+# under that name and the current bucket.
+#
+# An empty list means the collector has nowhere to reclaim from: enabling it
+# then refuses to register rather than deleting nothing while looking enabled.
+gc:
+  providers: []
+  # - engine: "minio"
+  #   bucket: ""
+  #   endpoint: ""
+  #   accessKeyID: ""
+  #   secretAccessKey: ""
+  #   sessionToken: ""
+  #   region: ""

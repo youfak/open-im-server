@@ -102,13 +102,25 @@ func (e *E2EERpcCmd) start(ctx context.Context, cfg *e2ee.Config, client discove
 	att.RedisConfig = cfg.RedisConfig
 	if att.RpcConfig.Enabled {
 		storage, err := attachmentObjectStorage(ctx, att)
-		if err != nil {
+		switch {
+		case err != nil:
 			log.ZError(ctx, "attachment object storage is unavailable; the attachment domain is not mounted", err)
-		} else {
+		case storage.Engine() != config.AttachmentUploadEngine:
+			// The collector looks an object up by the engine name recorded on
+			// it. An adapter that reports another name would create objects
+			// nothing can ever reclaim, so the domain is not mounted.
+			log.ZError(ctx, "the attachment upload storage reports an unexpected engine name; the attachment domain is not mounted",
+				errs.New("attachment: the upload storage reports engine "+storage.Engine()+
+					", the collector looks objects up by "+config.AttachmentUploadEngine).Wrap())
+		default:
 			att.Storage = storage
 		}
 	}
-	attachment.Mount(ctx, att, client, server)
+	if attachment.Mount(ctx, att, client, server) {
+		// Only a domain that was actually mounted, and that therefore enforces
+		// its own budget, may stop spending the process-wide one.
+		startrpc.ExcludeFromSharedBudget(attachment.BudgetExemptMethodPrefix())
+	}
 	return nil
 }
 
@@ -118,8 +130,8 @@ func (e *E2EERpcCmd) start(ctx context.Context, cfg *e2ee.Config, client discove
 // It reuses the deployment's existing MinIO configuration shape and adapter,
 // but it never falls back to the legacy plaintext upload credential: the two
 // paths must not share one identity, and the garbage collector keeps a third
-// credential set of its own because a collector needs to delete while an
-// uploader must not be able to.
+// credential set of its own, in the same configuration file, because a
+// collector needs to delete while an uploader must not be able to.
 func attachmentObjectStorage(ctx context.Context, cfg *attachment.Config) (attachment.ObjectStorage, error) {
 	m := cfg.RpcConfig.Minio
 	if m.Bucket == "" || m.InternalAddress == "" || m.AccessKeyID == "" || m.SecretAccessKey == "" {

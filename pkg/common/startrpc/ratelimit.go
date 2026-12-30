@@ -31,14 +31,17 @@ func NewRateLimiter(config *RateLimiter) ratelimit.Limiter {
 	)
 }
 
-func UnaryRateLimitInterceptor(limiter ratelimit.Limiter) grpc.ServerOption {
-	if limiter == nil {
-		return grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+// unaryRateLimit is the interceptor UnaryRateLimitInterceptor installs.
+func unaryRateLimit(limiter ratelimit.Limiter) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+		if limiter == nil {
 			return handler(ctx, req)
-		})
-	}
-
-	return grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+		}
+		// A domain that enforces its own budget must not spend the budget of
+		// the domains it shares this process with.
+		if sharedBudgetExempt(info.FullMethod) {
+			return handler(ctx, req)
+		}
 		done, err := limiter.Allow()
 		if err != nil {
 			log.ZWarn(ctx, "rpc rate limited", err, "method", info.FullMethod)
@@ -47,17 +50,24 @@ func UnaryRateLimitInterceptor(limiter ratelimit.Limiter) grpc.ServerOption {
 
 		defer done(ratelimit.DoneInfo{})
 		return handler(ctx, req)
-	})
+	}
 }
 
-func StreamRateLimitInterceptor(limiter ratelimit.Limiter) grpc.ServerOption {
-	if limiter == nil {
-		return grpc.ChainStreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-			return handler(srv, ss)
-		})
-	}
+func UnaryRateLimitInterceptor(limiter ratelimit.Limiter) grpc.ServerOption {
+	return grpc.ChainUnaryInterceptor(unaryRateLimit(limiter))
+}
 
-	return grpc.ChainStreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+// streamRateLimit is the interceptor StreamRateLimitInterceptor installs.
+func streamRateLimit(limiter ratelimit.Limiter) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if limiter == nil {
+			return handler(srv, ss)
+		}
+		// A domain that enforces its own budget must not spend the budget of
+		// the domains it shares this process with.
+		if sharedBudgetExempt(info.FullMethod) {
+			return handler(srv, ss)
+		}
 		done, err := limiter.Allow()
 		if err != nil {
 			log.ZWarn(ss.Context(), "rpc rate limited", err, "method", info.FullMethod)
@@ -66,5 +76,9 @@ func StreamRateLimitInterceptor(limiter ratelimit.Limiter) grpc.ServerOption {
 		defer done(ratelimit.DoneInfo{})
 
 		return handler(srv, ss)
-	})
+	}
+}
+
+func StreamRateLimitInterceptor(limiter ratelimit.Limiter) grpc.ServerOption {
+	return grpc.ChainStreamInterceptor(streamRateLimit(limiter))
 }

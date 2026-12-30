@@ -208,10 +208,13 @@ type AttachmentGC struct {
 	// uploads are enumerated. An empty value skips that sweep: enumerating a
 	// whole bucket is not something a deployment should get by accident.
 	UploadPrefix string `yaml:"uploadPrefix"`
-	// Providers lists the object-storage providers the collector may reclaim
-	// from, keyed by the provider name recorded on the object. A historical
-	// object is looked up by that recorded name and never by a current
-	// default, so switching the storage backend does not strand old objects.
+	// Providers is the FORMER location of the collector's endpoints.
+	//
+	// It moved to openim-attachment.yml (attachment.gc.providers) so that the
+	// engine and bucket names the uploader writes and the collector reads can
+	// never drift apart. The field is kept only to detect a deployment that
+	// still carries the old key: an enabled collector then refuses to
+	// register instead of reclaiming from a configuration nobody declared.
 	Providers []AttachmentGCProvider `yaml:"providers"`
 }
 
@@ -226,6 +229,30 @@ type AttachmentGCProvider struct {
 	SessionToken    string `yaml:"sessionToken"`
 	Region          string `yaml:"region"`
 }
+
+// AttachmentGCStorage is the collector's view of the object storage.
+//
+// It is deliberately part of the attachment configuration and not of the cron
+// task configuration: the collector looks a provider up by the engine name and
+// the bucket recorded on an object, and those are written by the upload path.
+// Two configuration files would let the two sides drift apart, and a drifted
+// name makes a historical object unreclaimable.
+type AttachmentGCStorage struct {
+	// Providers lists the object-storage providers the collector may reclaim
+	// from, keyed by the provider name recorded on the object. A historical
+	// object is looked up by that recorded name and never by a current
+	// default, so switching the storage backend does not strand old objects.
+	Providers []AttachmentGCProvider `yaml:"providers"`
+}
+
+// AttachmentUploadEngine is the provider name the attachment UPLOAD path
+// records on every object it creates.
+//
+// It is the engine name of the adapter the upload path builds. The upload path
+// refuses to mount when its adapter reports any other name, so this constant
+// cannot silently drift away from the adapter, and the collector can require
+// an entry under exactly this name for the current bucket.
+const AttachmentUploadEngine = "minio"
 
 type OfflinePushConfig struct {
 	Enable bool   `yaml:"enable"`
@@ -474,10 +501,18 @@ type Attachment struct {
 	// It reuses the deployment's existing MinIO configuration shape and
 	// adapter, but it is a SEPARATE credential set: the legacy plaintext
 	// upload path must not share one identity with the encrypted attachment
-	// path, and the garbage collector keeps its own credential set in
-	// cronTask.attachmentGC.providers, because a collector needs to delete
-	// while an uploader must not be able to.
+	// path, and the garbage collector keeps its own credential set in GC
+	// below, because a collector needs to delete while an uploader must not
+	// be able to.
 	Minio Minio `yaml:"minio"`
+
+	// GC holds the collector's object-storage endpoints and credentials.
+	//
+	// They live in THIS file, next to the upload and download credential, so
+	// that the engine and bucket names the uploader writes and the collector
+	// reads can never drift apart (ADR 0010 constraint 4). The credential
+	// sets stay separate: an uploader must not be able to delete.
+	GC AttachmentGCStorage `yaml:"gc"`
 
 	// DefaultStorageTTL is the SERVER STORAGE lifetime a request gets when it
 	// asks for the deployment default.
@@ -502,6 +537,12 @@ type Attachment struct {
 	MaxCiphertextLength int64 `yaml:"maxCiphertextLength"`
 	// MaxParts bounds the number of transfer parts of one upload.
 	MaxParts int32 `yaml:"maxParts"`
+
+	// MaxConcurrent bounds how many attachment calls may be in flight at
+	// once. It is the domain's own resource ceiling inside the process it
+	// shares with the key service, and it is never switched off: a zero value
+	// uses the reviewed default instead of meaning "unlimited".
+	MaxConcurrent int `yaml:"maxConcurrent"`
 }
 
 func (a *Attachment) GetConfigFileName() string {

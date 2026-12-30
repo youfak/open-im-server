@@ -56,9 +56,50 @@ func defaultAttachmentGCAssembler(conf *Config) attachmentGCAssembler {
 			return e2eestore.NewAttachmentMongo(mgocli.GetDB())
 		},
 		newProviders: func(context.Context) (attachment.Providers, error) {
-			return attachmentGCProviders(conf.CronTask.AttachmentGC.Providers)
+			return attachmentGCProviders(conf.AttachmentConfig.GC.Providers)
 		},
 	}
+}
+
+// validateAttachmentGCStorage refuses a collector whose storage configuration
+// could strand objects or could delete with a credential that is not its own.
+//
+// Three rules, all of them about not reclaiming from something the deployment
+// never declared:
+//
+//   - the former cronTask.attachmentGC.providers key is refused instead of
+//     being ignored: two sources of storage configuration would let the engine
+//     and bucket names drift apart again;
+//   - while the attachment upload path is enabled, one collector provider must
+//     cover exactly the engine and bucket the uploader writes, otherwise every
+//     new object would be unreclaimable;
+//   - the collector must not reuse the upload credential: an uploader must not
+//     be able to delete and a collector must not be able to upload.
+func validateAttachmentGCStorage(cfg config.AttachmentGC, att config.Attachment) error {
+	if len(cfg.Providers) > 0 {
+		return errs.New("attachment gc: cronTask.attachmentGC.providers moved to openim-attachment.yml (attachment.gc.providers); refusing to run with two sources of storage configuration").Wrap()
+	}
+	if !att.Enabled {
+		// The upload path is off. Historical objects may still have to be
+		// reclaimed, so the collector keeps whatever providers it was given.
+		return nil
+	}
+	bucket := att.Minio.Bucket
+	if bucket == "" {
+		return errs.New("attachment gc: the attachment domain is enabled but names no bucket; refusing to register the collector").Wrap()
+	}
+	for _, p := range att.GC.Providers {
+		if p.Engine != config.AttachmentUploadEngine || p.Bucket != bucket {
+			continue
+		}
+		if p.AccessKeyID != "" && p.AccessKeyID == att.Minio.AccessKeyID && p.SecretAccessKey == att.Minio.SecretAccessKey {
+			return errs.New("attachment gc: the collector reuses the upload credential; an uploader must not be able to delete and a collector must not be able to upload").Wrap()
+		}
+		return nil
+	}
+	return errs.New("attachment gc: no collector provider covers the current upload storage (engine " +
+		config.AttachmentUploadEngine + ", bucket " + bucket +
+		"); refusing to register a collector that could never reclaim a new object").Wrap()
 }
 
 // attachmentGCProviders turns the configured endpoints into a provider set.
@@ -106,6 +147,11 @@ func (c *cronServer) registerAttachmentGC(ctx context.Context, asm attachmentGCA
 	if !cfg.Enable {
 		log.ZInfo(ctx, "attachment gc is disabled")
 		return nil
+	}
+	// A collector that could only strand objects, or that would delete with the
+	// uploader's credential, must not be registered at all.
+	if err := validateAttachmentGCStorage(cfg, c.config.AttachmentConfig); err != nil {
+		return err
 	}
 
 	store, err := asm.newStore(ctx)

@@ -2,3 +2,33 @@ cronExecuteTime: 0 2 * * *
 retainChatRecords: 365
 fileExpireTime: 180
 deleteObjectType: ["msg-picture","msg-file", "msg-voice","msg-video","msg-video-snapshot","sdklog"]
+
+# attachmentGC schedules the attachment collector. It is OFF unless `enable` is
+# true, because a physical deletion is irreversible.
+#
+# Its object-storage endpoints and credentials are NOT configured here: they
+# live in openim-attachment.yml under `gc.providers`, next to the upload and
+# download credential, so that the uploader and the collector cannot drift
+# apart. A deployment that still carries `attachmentGC.providers` here is
+# refused instead of being silently ignored.
+#
+# The keys are declared (and not commented out) so that a container deployment
+# can override them from the environment.
+attachmentGC:
+  enable: false
+  # How often the worker runs the persisted delete tasks that are due.
+  sweepInterval: 5m
+  # Periodic sweeps. An empty value registers no sweep: planning deletions is
+  # opt-in, the worker alone only executes what a sweep already planned.
+  scanCron: ""
+  # Bounds one pass over the due delete tasks.
+  taskBatch: 100
+  # Bounds one sweep.
+  scanLimit: 500
+  # How long an uploaded object must be idle before the orphan sweep considers
+  # it. Zero uses the reviewed default.
+  orphanIdleMs: 0
+  # The object-key prefix under which unfinished multipart uploads are
+  # enumerated. An empty value skips that sweep instead of enumerating a whole
+  # bucket by accident.
+  uploadPrefix: "e2ee/"
