@@ -11,6 +11,7 @@ services:
   openim-rpc-friend: 1
   openim-rpc-msg: 1
   openim-rpc-third: 1
+  openim-rpc-e2ee: 1
 tools:
   - check-free-memory
   - check-component

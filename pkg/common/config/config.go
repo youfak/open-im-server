@@ -299,6 +299,42 @@ type Auth struct {
 	CircuitBreaker CircuitBreaker `yaml:"circuitBreaker"`
 }
 
+// E2EE holds the configuration of the end-to-end encryption RPC domain.
+//
+// The three switches are deliberately separate, because they answer different
+// questions and must never be collapsed into one flag (AGENTS.md section 26):
+//
+//   - Enabled answers "does this deployment understand the E2EE modules at
+//     all". It is a deployment compatibility switch.
+//   - UserVisible answers "may a client offer E2EE to a user".
+//   - SecurityEnforced answers "must an E2EE conversation refuse plaintext".
+//
+// Turning any of them off must never make an existing E2EE session accept
+// plaintext, and must never unlock data that has already expired.
+type E2EE struct {
+	RPC            RPC            `yaml:"rpc"`
+	Prometheus     Prometheus     `yaml:"prometheus"`
+	RateLimiter    RateLimiter    `yaml:"rateLimiter"`
+	CircuitBreaker CircuitBreaker `yaml:"circuitBreaker"`
+
+	Enabled          bool `yaml:"enabled"`
+	UserVisible      bool `yaml:"userVisible"`
+	SecurityEnforced bool `yaml:"securityEnforced"`
+
+	// The lowest secure client version this deployment accepts. A client below
+	// it must be refused, not downgraded.
+	MinSecureVersion string `yaml:"minSecureVersion"`
+	// Cipher suites this deployment understands. Used for capability
+	// negotiation, never for downgrade.
+	SupportedCipherSuites []string `yaml:"supportedCipherSuites"`
+	// Hard limit on an envelope, enforced before any parsing.
+	MaxEnvelopeBytes int `yaml:"maxEnvelopeBytes"`
+}
+
+func (e *E2EE) GetConfigFileName() string {
+	return OpenIMRPCE2EECfgFileName
+}
+
 type Conversation struct {
 	RPC            RPC            `yaml:"rpc"`
 	Prometheus     Prometheus     `yaml:"prometheus"`
@@ -460,6 +496,7 @@ type RpcService struct {
 	Auth           string `yaml:"auth"`
 	Conversation   string `yaml:"conversation"`
 	Third          string `yaml:"third"`
+	E2EE           string `yaml:"e2ee"`
 }
 
 func (r *RpcService) GetServiceNames() []string {
@@ -473,6 +510,7 @@ func (r *RpcService) GetServiceNames() []string {
 		r.Auth,
 		r.Conversation,
 		r.Third,
+		r.E2EE,
 	}
 }
 
@@ -887,6 +925,7 @@ const (
 	OpenIMPushCfgFileName            = "openim-push.yml"
 	OpenIMRPCAuthCfgFileName         = "openim-rpc-auth.yml"
 	OpenIMRPCConversationCfgFileName = "openim-rpc-conversation.yml"
+	OpenIMRPCE2EECfgFileName         = "openim-rpc-e2ee.yml"
 	OpenIMRPCFriendCfgFileName       = "openim-rpc-friend.yml"
 	OpenIMRPCGroupCfgFileName        = "openim-rpc-group.yml"
 	OpenIMRPCMsgCfgFileName          = "openim-rpc-msg.yml"

@@ -1,0 +1,58 @@
+rpc:
+  # The IP address where this RPC service registers itself; if left blank, it defaults to the internal network IP
+  registerIP:
+  # IP address that the RPC service listens on; setting to 0.0.0.0 listens on both internal and external IPs. If left blank, it automatically uses the internal network IP
+  listenIP: 0.0.0.0
+  # autoSetPorts indicates whether to automatically set the ports
+  # if you use in kubernetes, set it to false
+  autoSetPorts: true
+  # List of ports that the RPC service listens on; configuring multiple ports will launch multiple instances. These must match the number of configured prometheus ports
+  # It will only take effect when autoSetPorts is set to false.
+  ports:
+
+prometheus:
+  # Enable Prometheus metrics exposure for this service; set to true to allow scraping.
+  enable: true
+  # List of ports that Prometheus listens on; these must match the number of rpc.ports to ensure correct monitoring setup
+  # It will only take effect when autoSetPorts is set to false.
+  ports:
+
+ratelimiter:
+  # Whether to enable rate limiting
+  enable: false
+  # WindowSize defines time duration per window
+  window: 20s
+  # BucketNum defines bucket number for each window
+  bucket: 500
+  # CPU threshold; valid range 0-1000 (1000 = 100%)
+  cpuThreshold: 850
+
+circuitBreaker:
+  enable: false
+  window: 5s
+  bucket: 100
+  success: 0.6
+  request: 500
+
+# Deployment compatibility: does this deployment understand the E2EE modules at
+# all. It is NOT a user-visible capability and NOT a security enforcement state.
+enabled: false
+
+# User-visible capability: may a client offer end-to-end encryption to a user.
+userVisible: false
+
+# Security enforcement: must an E2EE conversation refuse plaintext.
+# Turning this off must never make an existing E2EE session accept plaintext,
+# and must never unlock data that has already expired.
+securityEnforced: false
+
+# The lowest secure client version this deployment accepts. A client below it
+# must be refused, not downgraded.
+minSecureVersion: ""
+
+# Cipher suites this deployment understands. Used for capability negotiation,
+# never for downgrade.
+supportedCipherSuites: []
+
+# Hard limit on an envelope, enforced before any parsing.
+maxEnvelopeBytes: 1048576
