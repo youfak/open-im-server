@@ -50,6 +50,21 @@ func addTestReference(t *testing.T, store e2eestore.AttachmentStore, r *e2eestor
 	}
 }
 
+// revokeAccess moves objects to DELETE_PENDING.
+//
+// It is the state a review for a reference-blocking reason requires: the
+// object must no longer be able to gain a reference, otherwise the review could
+// be invalidated by a racing forward.
+func revokeAccess(t *testing.T, store e2eestore.AttachmentStore, objectIDs ...string) {
+	t.Helper()
+	m := newTestMachine(store)
+	for _, id := range objectIDs {
+		if _, err := m.RequestDelete(context.Background(), id); err != nil {
+			t.Fatalf("revoke access on %s: %v", id, err)
+		}
+	}
+}
+
 // blockingReasons are the reasons that require an empty authoritative
 // reference set.
 var blockingReasons = []ReclaimReason{
@@ -103,6 +118,7 @@ func TestAnyAuthoritativeReferenceBlocksAReclamation(t *testing.T) {
 				UserID:         "owner-1",
 				HolderID:       "holder-1",
 			})
+			revokeAccess(t, store, "obj")
 			r := newTestReviewer(store, nil)
 
 			review, err := r.Review(ctx, "obj", reason)
@@ -118,6 +134,9 @@ func TestAnyAuthoritativeReferenceBlocksAReclamation(t *testing.T) {
 			if review.Objects[0].AuthoritativeCount != 1 {
 				t.Errorf("%s: authoritative count is %d", name, review.Objects[0].AuthoritativeCount)
 			}
+			if review.Objects[0].StillAcceptsReferences {
+				t.Errorf("%s: access was revoked, so the review must be stable", name)
+			}
 		}
 	}
 }
@@ -129,6 +148,9 @@ func TestAnObjectWithoutReferencesMayBeReclaimed(t *testing.T) {
 	for _, reason := range reasons {
 		store := e2eestore.NewAttachmentMemory()
 		newReclaimableObject(t, store, "obj")
+		if reason != ReclaimReasonStorageExpiry {
+			revokeAccess(t, store, "obj")
+		}
 		r := newTestReviewer(store, nil)
 
 		review, err := r.Review(ctx, "obj", reason)
@@ -138,6 +160,49 @@ func TestAnObjectWithoutReferencesMayBeReclaimed(t *testing.T) {
 		if !review.MayReclaim {
 			t.Errorf("%s: an unreferenced object past its deadline must be reclaimable", reason)
 		}
+	}
+}
+
+// TestAReviewIsRefusedWhileTheObjectStillAcceptsReferences pins the stability
+// rule: a review that a racing forward could invalidate is not a decision.
+func TestAReviewIsRefusedWhileTheObjectStillAcceptsReferences(t *testing.T) {
+	ctx := context.Background()
+	store := e2eestore.NewAttachmentMemory()
+	newReclaimableObject(t, store, "obj")
+	r := newTestReviewer(store, nil)
+
+	unstable, err := r.Review(ctx, "obj", ReclaimReasonDestruction)
+	if err != nil {
+		t.Fatalf("review before revocation: %v", err)
+	}
+	if unstable.MayReclaim {
+		t.Error("a review must not allow a reclamation while the object can still gain a reference")
+	}
+	if !unstable.Objects[0].StillAcceptsReferences {
+		t.Error("StillAcceptsReferences must be reported")
+	}
+
+	revokeAccess(t, store, "obj")
+	stable, err := r.Review(ctx, "obj", ReclaimReasonDestruction)
+	if err != nil {
+		t.Fatalf("review after revocation: %v", err)
+	}
+	if !stable.MayReclaim {
+		t.Error("after access is revoked an unreferenced object must be reclaimable")
+	}
+	if stable.Objects[0].StillAcceptsReferences {
+		t.Error("a revoked object no longer accepts references")
+	}
+
+	// Server storage expiry is the exception: it does not wait for references.
+	other := e2eestore.NewAttachmentMemory()
+	newReclaimableObject(t, other, "obj")
+	expiry, err := newTestReviewer(other, nil).Review(ctx, "obj", ReclaimReasonStorageExpiry)
+	if err != nil {
+		t.Fatalf("storage expiry review: %v", err)
+	}
+	if !expiry.MayReclaim {
+		t.Error("a storage expiry must not wait for access revocation")
 	}
 }
 
@@ -165,6 +230,7 @@ func TestStorageExpiryIsNotBlockedByAMessageReference(t *testing.T) {
 		t.Error("a message reference must not keep the remote object past its storage lifetime")
 	}
 
+	revokeAccess(t, store, "obj")
 	destruction, err := r.Review(ctx, "obj", ReclaimReasonDestruction)
 	if err != nil {
 		t.Fatalf("destruction review: %v", err)
@@ -186,6 +252,7 @@ func TestDeadlineNotReachedBlocks(t *testing.T) {
 		UnreferencedExpiresAt: 3_000,
 		LifecycleVersion:      1,
 	})
+	revokeAccess(t, store, "obj")
 	r := newTestReviewer(store, nil)
 
 	for _, reason := range []ReclaimReason{ReclaimReasonStorageExpiry, ReclaimReasonUnreferenced} {
@@ -267,6 +334,7 @@ func TestADriftedCounterNeverDecides(t *testing.T) {
 		Seq:            1,
 		UserID:         "owner-1",
 	})
+	revokeAccess(t, under, "obj")
 	review, err := newTestReviewer(under, nil).Review(ctx, "obj", ReclaimReasonDestruction)
 	if err != nil {
 		t.Fatalf("under-reporting counter: %v", err)
@@ -282,6 +350,7 @@ func TestADriftedCounterNeverDecides(t *testing.T) {
 	over := newCachedCounterStore(e2eestore.NewAttachmentMemory())
 	newReclaimableObject(t, over, "obj")
 	over.cached["obj"] = 5
+	revokeAccess(t, over, "obj")
 	review, err = newTestReviewer(over, nil).Review(ctx, "obj", ReclaimReasonOrphan)
 	if err != nil {
 		t.Fatalf("over-reporting counter: %v", err)
@@ -310,6 +379,7 @@ func TestCounterDriftIsDetectableAndRepairable(t *testing.T) {
 			UserID:         "owner-1",
 		})
 	}
+	revokeAccess(t, store, "obj")
 	r := newTestReviewer(store, nil)
 
 	before, err := r.Review(ctx, "obj", ReclaimReasonDestruction)
@@ -379,6 +449,7 @@ func TestSelfDeleteDoesNotAffectAnotherUser(t *testing.T) {
 		t.Fatalf("the other user must keep its reference, got %d references", len(refs))
 	}
 
+	revokeAccess(t, store, "obj")
 	review, err := r.Review(ctx, "obj", ReclaimReasonDestruction)
 	if err != nil {
 		t.Fatalf("review: %v", err)
@@ -486,6 +557,7 @@ func TestRemoveMessageReferencesOnlyClearsThatMessage(t *testing.T) {
 		t.Fatalf("removed %d references, want the 2 of that message", removed)
 	}
 
+	revokeAccess(t, store, "obj")
 	review, err := r.Review(ctx, "obj", ReclaimReasonDestruction)
 	if err != nil {
 		t.Fatalf("review: %v", err)
@@ -518,6 +590,7 @@ func TestDerivedGroupIsReclaimedTogether(t *testing.T) {
 	if err := r.AddDerivedReference(ctx, "obj", "thumb"); err != nil {
 		t.Fatalf("add derived reference: %v", err)
 	}
+	revokeAccess(t, store, "obj", "thumb")
 
 	// A single-object review must not reclaim an original whose derived object
 	// would be left behind.
@@ -540,15 +613,33 @@ func TestDerivedGroupIsReclaimedTogether(t *testing.T) {
 		t.Fatalf("the group has %d members, want 2", len(group.Objects))
 	}
 
-	// An independent reference on the derived object blocks the whole group.
-	addTestReference(t, store, &e2eestore.AttachmentReference{
+	// An independent reference on the derived object blocks the whole group. It
+	// has to be written while the object still accepts references.
+	other := e2eestore.NewAttachmentMemory()
+	newReclaimableObject(t, other, "obj")
+	newTestObjectWith(t, other, &e2eestore.AttachmentObject{
+		ObjectID:              "thumb",
+		OwnerUserID:           "owner-1",
+		State:                 e2eestore.AttachmentStateActive,
+		DerivedFromObjectID:   "obj",
+		StorageExpiresAt:      1_500,
+		UnreferencedExpiresAt: 1_500,
+		LifecycleVersion:      1,
+	})
+	r2 := newTestReviewer(other, nil)
+	if err := r2.AddDerivedReference(ctx, "obj", "thumb"); err != nil {
+		t.Fatalf("add derived reference: %v", err)
+	}
+	addTestReference(t, other, &e2eestore.AttachmentReference{
 		ObjectID:       "thumb",
 		Kind:           e2eestore.AttachmentReferenceFavorite,
 		ConversationID: "c1",
 		Seq:            1,
 		UserID:         "owner-1",
 	})
-	group, err = r.ReviewGroup(ctx, "obj", ReclaimReasonDestruction)
+	revokeAccess(t, other, "obj", "thumb")
+
+	group, err = r2.ReviewGroup(ctx, "obj", ReclaimReasonDestruction)
 	if err != nil {
 		t.Fatalf("group review with a favourite: %v", err)
 	}
@@ -621,6 +712,7 @@ func TestDerivedLinkAcrossAccountOrAttachmentIsRefused(t *testing.T) {
 		Kind:     e2eestore.AttachmentReferenceDerived,
 		HolderID: "thumb",
 	})
+	revokeAccess(t, store, "obj")
 	if _, err := r.ReviewGroup(ctx, "obj", ReclaimReasonDestruction); !errors.Is(err, ErrDerivedCrossAccount) {
 		t.Errorf("group review with a cross-account link: got %v, want ErrDerivedCrossAccount", err)
 	}
@@ -645,6 +737,9 @@ func TestForcedRetentionBlocksEveryReason(t *testing.T) {
 	for _, reason := range reasons {
 		store := e2eestore.NewAttachmentMemory()
 		newReclaimableObject(t, store, "obj")
+		if reason != ReclaimReasonStorageExpiry {
+			revokeAccess(t, store, "obj")
+		}
 		r := newTestReviewer(store, fixedRetention{forced: true, reason: "group dissolution policy"})
 
 		review, err := r.Review(ctx, "obj", reason)
@@ -662,6 +757,7 @@ func TestForcedRetentionBlocksEveryReason(t *testing.T) {
 	// A policy that cannot answer must not be read as "no retention".
 	store := e2eestore.NewAttachmentMemory()
 	newReclaimableObject(t, store, "obj")
+	revokeAccess(t, store, "obj")
 	broken := newTestReviewer(store, fixedRetention{err: errors.New("policy unavailable")})
 	if _, err := broken.Review(ctx, "obj", ReclaimReasonOrphan); err == nil {
 		t.Error("a policy error must not be read as no retention")

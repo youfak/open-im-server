@@ -144,6 +144,10 @@ type ObjectReview struct {
 	// DeadlineNotReached is true when the reason carries a deadline that has not
 	// ended yet.
 	DeadlineNotReached bool
+	// StillAcceptsReferences is true when the object could still gain a new
+	// reference, so the authoritative set read here could be invalidated before
+	// the physical deletion.
+	StillAcceptsReferences bool
 
 	// MayReclaim is the decision. It is derived from the authoritative set, the
 	// forced retention and the deadline, never from the counter.
@@ -164,6 +168,10 @@ type Review struct {
 // It is the mandatory path before any physical deletion: a counter must never
 // be the basis of a deletion, and the upstream GetKeyCount(engine, key) style
 // row count must not be used at all (ADR 0009 section 2.15).
+//
+// A review for a reason whose references block is only meaningful after access
+// was revoked: the object must already be in a state that refuses new
+// references, otherwise the review can be invalidated by a racing forward.
 type Reviewer struct {
 	store  e2eestore.AttachmentStore
 	policy RetentionPolicy
@@ -235,6 +243,19 @@ func (r *Reviewer) reviewObject(
 	}
 
 	if reason.referencesBlock() && len(review.Blocking) > 0 {
+		review.MayReclaim = false
+	}
+	// A review is only stable once the object can no longer gain a reference.
+	// Otherwise a forward that lands between this review and the physical
+	// deletion would be deleted with the object, which is exactly the race the
+	// authoritative re-check exists to prevent. Access revocation therefore has
+	// to come first (AGENTS.md section 16.7).
+	//
+	// Server storage expiry is the exception: it does not wait for references at
+	// all, and an object whose storage lifetime ended must not become
+	// downloadable again, so a late reference cannot resurrect it.
+	if reason.referencesBlock() && o.State.AcceptsReferences() {
+		review.StillAcceptsReferences = true
 		review.MayReclaim = false
 	}
 	if review.UnknownState {
