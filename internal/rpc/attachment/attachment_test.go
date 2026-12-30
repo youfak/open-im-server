@@ -30,6 +30,7 @@ type fakeStorage struct {
 	abortedIDs    []string
 	completedIDs  []string
 	accessKeys    []string
+	accessTTLs    []time.Duration
 
 	failAbort bool
 }
@@ -77,8 +78,9 @@ func (f *fakeStorage) StatObject(_ context.Context, key string) (*s3.ObjectInfo,
 	return &s3.ObjectInfo{Key: key, Size: f.statSize, ETag: "etag"}, nil
 }
 
-func (f *fakeStorage) AccessURL(_ context.Context, key string, _ time.Duration) (string, error) {
+func (f *fakeStorage) AccessURL(_ context.Context, key string, expire time.Duration) (string, error) {
 	f.accessKeys = append(f.accessKeys, key)
+	f.accessTTLs = append(f.accessTTLs, expire)
 	return "https://storage.invalid/" + key + "?sig=1", nil
 }
 
@@ -937,6 +939,7 @@ func TestEveryDownloadCredentialIsRefusedWhenNoAuthorizerIsConfigured(t *testing
 	srv, store, _ := newTestServer(t, storage, 1000)
 	ctx := ctxAs(testUser)
 	seedObject(t, store, testObject, e2eestore.AttachmentStateBound, 0)
+	seedGrantingReference(t, store, testObject, testUser, 0)
 
 	if _, err := srv.GetE2EEAttachmentURL(ctx, &pbattachment.GetE2EEAttachmentURLReq{
 		ObjectID: testObject,
@@ -985,7 +988,9 @@ func TestAnAuthorizedCallerGetsAShortLivedCredential(t *testing.T) {
 	auth := &recordingAuthorizer{}
 	srv.config.Authorizer = auth
 	ctx := ctxAs(testUser)
-	seedObject(t, store, testObject, e2eestore.AttachmentStateBound, 1000+60000)
+	// The server storage lifetime must outlive the configured credential
+	// lifetime, so this case exercises the configured lifetime itself.
+	seedObject(t, store, testObject, e2eestore.AttachmentStateBound, 1000+600000)
 	if _, err := store.AddReference(ctx, &e2eestore.AttachmentReference{
 		ObjectID:       testObject,
 		Kind:           e2eestore.AttachmentReferenceMessage,
@@ -1025,6 +1030,7 @@ func TestADownloadIsRefusedWhenTheAuthorizerRefuses(t *testing.T) {
 	srv.config.Authorizer = &recordingAuthorizer{deny: true}
 	ctx := ctxAs(testUser)
 	seedObject(t, store, testObject, e2eestore.AttachmentStateBound, 0)
+	seedGrantingReference(t, store, testObject, testUser, 0)
 
 	if _, err := srv.GetE2EEAttachmentURL(ctx, &pbattachment.GetE2EEAttachmentURLReq{
 		ObjectID: testObject,
