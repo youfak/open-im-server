@@ -41,26 +41,26 @@ const (
 )
 
 type attachmentObjectDoc struct {
-	ObjectID              string                    `bson:"object_id"`
-	OwnerUserID           string                    `bson:"owner_user_id"`
-	OwnerDeviceID         string                    `bson:"owner_device_id"`
-	Provider              string                    `bson:"provider"`
-	Bucket                string                    `bson:"bucket"`
-	ObjectKey             string                    `bson:"object_key"`
-	VersionID             string                    `bson:"version_id"`
-	ContainerVersion      int32                     `bson:"container_version"`
-	CiphertextLength      int64                     `bson:"ciphertext_length"`
-	ChunkSize             uint32                    `bson:"chunk_size"`
-	Role                  int32                     `bson:"role"`
-	DerivedFromObjectID   string                    `bson:"derived_from_object_id"`
-	State                 AttachmentState           `bson:"state"`
-	RetentionOrigin       AttachmentRetentionOrigin `bson:"retention_origin"`
-	StorageExpiresAt      int64                     `bson:"storage_expires_at"`
-	AttachmentDestroyAt   int64                     `bson:"attachment_destroy_at"`
-	UnreferencedExpiresAt int64                     `bson:"unreferenced_expires_at"`
-	LifecycleVersion      int64                     `bson:"lifecycle_version"`
-	CreatedAt             int64                     `bson:"created_at"`
-	UpdatedAt             int64                     `bson:"updated_at"`
+	ObjectID              string                  `bson:"object_id"`
+	OwnerUserID           string                  `bson:"owner_user_id"`
+	OwnerDeviceID         string                  `bson:"owner_device_id"`
+	Provider              string                  `bson:"provider"`
+	Bucket                string                  `bson:"bucket"`
+	ObjectKey             string                  `bson:"object_key"`
+	VersionID             string                  `bson:"version_id"`
+	ContainerVersion      int32                   `bson:"container_version"`
+	CiphertextLength      int64                   `bson:"ciphertext_length"`
+	ChunkSize             uint32                  `bson:"chunk_size"`
+	Role                  int32                   `bson:"role"`
+	DerivedFromObjectID   string                  `bson:"derived_from_object_id"`
+	State                 AttachmentState         `bson:"state"`
+	ReclaimOrigin         AttachmentReclaimOrigin `bson:"reclaim_origin"`
+	StorageExpiresAt      int64                   `bson:"storage_expires_at"`
+	AttachmentDestroyAt   int64                   `bson:"attachment_destroy_at"`
+	UnreferencedExpiresAt int64                   `bson:"unreferenced_expires_at"`
+	LifecycleVersion      int64                   `bson:"lifecycle_version"`
+	CreatedAt             int64                   `bson:"created_at"`
+	UpdatedAt             int64                   `bson:"updated_at"`
 }
 
 type attachmentSessionDoc struct {
@@ -274,7 +274,7 @@ func attachmentObjectToDoc(o *AttachmentObject) attachmentObjectDoc {
 		Role:                  o.Role,
 		DerivedFromObjectID:   o.DerivedFromObjectID,
 		State:                 o.State,
-		RetentionOrigin:       o.RetentionOrigin,
+		ReclaimOrigin:         o.ReclaimOrigin,
 		StorageExpiresAt:      o.StorageExpiresAt,
 		AttachmentDestroyAt:   o.AttachmentDestroyAt,
 		UnreferencedExpiresAt: o.UnreferencedExpiresAt,
@@ -299,7 +299,7 @@ func docToAttachmentObject(d *attachmentObjectDoc) *AttachmentObject {
 		Role:                  d.Role,
 		DerivedFromObjectID:   d.DerivedFromObjectID,
 		State:                 d.State,
-		RetentionOrigin:       d.RetentionOrigin,
+		ReclaimOrigin:         d.ReclaimOrigin,
 		StorageExpiresAt:      d.StorageExpiresAt,
 		AttachmentDestroyAt:   d.AttachmentDestroyAt,
 		UnreferencedExpiresAt: d.UnreferencedExpiresAt,
@@ -476,7 +476,7 @@ func (m *AttachmentMongo) UpdateObjectState(ctx context.Context, o *AttachmentOb
 	}
 	update := bson.M{"$set": bson.M{
 		"state":                   o.State,
-		"retention_origin":        o.RetentionOrigin,
+		"reclaim_origin":          o.ReclaimOrigin,
 		"storage_expires_at":      o.StorageExpiresAt,
 		"attachment_destroy_at":   o.AttachmentDestroyAt,
 		"unreferenced_expires_at": o.UnreferencedExpiresAt,

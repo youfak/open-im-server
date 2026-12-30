@@ -26,6 +26,40 @@ import (
 // losing the version race is reported instead of being retried forever.
 const defaultMaxAttempts = 8
 
+// reclaimStates are the states in which a reclaim origin is meaningful: access
+// has been revoked or a deletion is being blocked.
+var reclaimStates = map[e2eestore.AttachmentState]bool{
+	e2eestore.AttachmentStateDeletePending:    true,
+	e2eestore.AttachmentStateDeleting:         true,
+	e2eestore.AttachmentStateDeleted:          true,
+	e2eestore.AttachmentStateDeleteFailed:     true,
+	e2eestore.AttachmentStateRetentionBlocked: true,
+}
+
+// validOrigin reports whether an origin may be recorded. An unspecified origin
+// is never recorded: the projection would not be decidable.
+func validOrigin(origin e2eestore.AttachmentReclaimOrigin) bool {
+	return origin == e2eestore.AttachmentReclaimOriginStorageExpiry ||
+		origin == e2eestore.AttachmentReclaimOriginDestruction
+}
+
+// strongerOrigin returns the origin that must be kept. A destruction always
+// wins over a storage expiry, because it is the one that also destroys the
+// controlled local copies; an unspecified request never overwrites a recorded
+// origin.
+func strongerOrigin(current, requested e2eestore.AttachmentReclaimOrigin) e2eestore.AttachmentReclaimOrigin {
+	if current == e2eestore.AttachmentReclaimOriginDestruction {
+		return current
+	}
+	if requested == e2eestore.AttachmentReclaimOriginDestruction {
+		return requested
+	}
+	if current == e2eestore.AttachmentReclaimOriginStorageExpiry {
+		return current
+	}
+	return requested
+}
+
 // Machine drives the twelve-state machine over a persistent store.
 //
 // It holds no state of its own: no timer, no queue, no cache. Everything it
@@ -67,11 +101,15 @@ type Result struct {
 // object unchanged, without a write and without an error. An illegal
 // transition is refused with ErrIllegalTransition and never silently
 // downgraded to something else.
+//
+// Entering a reclamation state from outside one requires an origin, so this
+// entry point cannot create a reclamation with an undecidable projection; use
+// RequestDelete, RequestStorageReclaim or BlockDeletion for those.
 func (m *Machine) Transition(ctx context.Context, objectID string, to e2eestore.AttachmentState) (*Result, error) {
-	return m.apply(ctx, objectID, to, e2eestore.AttachmentRetentionOriginUnspecified, false, nil)
+	return m.apply(ctx, objectID, to, e2eestore.AttachmentReclaimOriginUnspecified, false, nil)
 }
 
-// RequestDelete revokes access by moving the object to DELETE_PENDING.
+// RequestDelete revokes access for an all-device destruction.
 //
 // Access revocation must never wait for anything: it happens before the
 // physical deletion, and it is not blocked by references, by a pending upload
@@ -82,17 +120,31 @@ func (m *Machine) Transition(ctx context.Context, objectID string, to e2eestore.
 // when access is already revoked the call returns AlreadyRequested.
 func (m *Machine) RequestDelete(ctx context.Context, objectID string) (*Result, error) {
 	return m.apply(ctx, objectID, e2eestore.AttachmentStateDeletePending,
-		e2eestore.AttachmentRetentionOriginUnspecified, true, nil)
+		e2eestore.AttachmentReclaimOriginDestruction, true, nil)
+}
+
+// RequestStorageReclaim revokes access in order to reclaim only the REMOTE
+// copy after the server storage lifetime ended.
+//
+// It is not a destruction: the chat message stays, an already downloaded local
+// copy stays, and no local destruction may be triggered. The recorded origin
+// keeps every state of this reclamation projecting to EXPIRED.
+//
+// It never downgrades an origin: an object whose access was already revoked for
+// a destruction stays a destruction.
+func (m *Machine) RequestStorageReclaim(ctx context.Context, objectID string) (*Result, error) {
+	return m.apply(ctx, objectID, e2eestore.AttachmentStateDeletePending,
+		e2eestore.AttachmentReclaimOriginStorageExpiry, true, nil)
 }
 
 // BlockDeletion records that a deletion was stopped by a retention policy or by
 // an object lock.
 //
 // The origin is mandatory and is persisted, because the client projection of
-// RETENTION_BLOCKED depends on it and must still be correct after a restart. A
-// blocked storage expiry projects to EXPIRED, a blocked destruction request
-// projects to PENDING_DELETION.
-func (m *Machine) BlockDeletion(ctx context.Context, objectID string, origin e2eestore.AttachmentRetentionOrigin) (*Result, error) {
+// RETENTION_BLOCKED depends on it and must still be correct after a restart.
+// An origin may only be strengthened: a destruction is never downgraded to a
+// storage expiry.
+func (m *Machine) BlockDeletion(ctx context.Context, objectID string, origin e2eestore.AttachmentReclaimOrigin) (*Result, error) {
 	return m.apply(ctx, objectID, e2eestore.AttachmentStateRetentionBlocked, origin, false, nil)
 }
 
@@ -111,12 +163,12 @@ func (m *Machine) ExpireStorage(ctx context.Context, objectID string) (*Result, 
 		return nil
 	}
 	return m.apply(ctx, objectID, e2eestore.AttachmentStateExpired,
-		e2eestore.AttachmentRetentionOriginUnspecified, false, guard)
+		e2eestore.AttachmentReclaimOriginUnspecified, false, guard)
 }
 
-// deletionAlreadyRequested reports whether a destruction request already
-// revoked access. EXPIRED is deliberately not in this set: a destruction
-// request on a storage-expired object still has to run.
+// deletionAlreadyRequested reports whether a reclamation request already revoked
+// access. EXPIRED is deliberately not in this set: an object whose storage
+// lifetime ended still has to be reclaimed.
 func deletionAlreadyRequested(s e2eestore.AttachmentState) bool {
 	switch s {
 	case e2eestore.AttachmentStateDeletePending,
@@ -141,17 +193,10 @@ func (m *Machine) apply(
 	ctx context.Context,
 	objectID string,
 	to e2eestore.AttachmentState,
-	origin e2eestore.AttachmentRetentionOrigin,
+	origin e2eestore.AttachmentReclaimOrigin,
 	deleteRequest bool,
 	guard func(*e2eestore.AttachmentObject) error,
 ) (*Result, error) {
-	// A blocked deletion without a recorded reason would project to the
-	// weaker value, so no entry point may create one.
-	if to == e2eestore.AttachmentStateRetentionBlocked &&
-		origin != e2eestore.AttachmentRetentionOriginStorageExpiry &&
-		origin != e2eestore.AttachmentRetentionOriginDestroyRequest {
-		return nil, ErrOriginRequired
-	}
 	for attempt := 0; attempt < m.maxAttempts; attempt++ {
 		current, err := m.store.GetObject(ctx, objectID)
 		if err != nil {
@@ -161,18 +206,39 @@ func (m *Machine) apply(
 			return nil, ErrUnknownState
 		}
 
+		// The origin that this write would record. Inside a reclamation it is
+		// carried forward and may only be strengthened; entering one from
+		// outside takes the requested origin, which is validated below, after
+		// the legality check, so an illegal transition is reported as illegal.
+		nextOrigin := e2eestore.AttachmentReclaimOriginUnspecified
+		if reclaimStates[to] {
+			if reclaimStates[current.State] {
+				nextOrigin = strongerOrigin(current.ReclaimOrigin, origin)
+			} else {
+				nextOrigin = origin
+			}
+		}
+
 		// A blocked deletion must never be re-reported with a weaker origin: if
-		// a destruction request is blocked after a storage expiry was blocked,
-		// the projection has to become PENDING_DELETION, not stay EXPIRED.
+		// a destruction is blocked after a storage expiry was blocked, the
+		// projection has to become PENDING_DELETION, not stay EXPIRED.
 		escalate := current.State == e2eestore.AttachmentStateRetentionBlocked &&
 			to == e2eestore.AttachmentStateRetentionBlocked &&
-			origin == e2eestore.AttachmentRetentionOriginDestroyRequest &&
-			current.RetentionOrigin != e2eestore.AttachmentRetentionOriginDestroyRequest
+			nextOrigin != current.ReclaimOrigin
 
-		if current.State == to && !escalate {
+		// A destruction that arrives after access was already revoked for a
+		// storage expiry must still be recorded: the state does not change, but
+		// the origin becomes a destruction, so a client destroys its controlled
+		// local copy. Without this write the destruction would be silently lost.
+		strengthen := deleteRequest &&
+			origin == e2eestore.AttachmentReclaimOriginDestruction &&
+			reclaimStates[current.State] &&
+			current.ReclaimOrigin != e2eestore.AttachmentReclaimOriginDestruction
+
+		if current.State == to && !escalate && !strengthen {
 			return &Result{Object: current, Changed: false, AlreadyRequested: deleteRequest}, nil
 		}
-		if deleteRequest && deletionAlreadyRequested(current.State) {
+		if deleteRequest && deletionAlreadyRequested(current.State) && !strengthen {
 			return &Result{Object: current, Changed: false, AlreadyRequested: true}, nil
 		}
 		if guard != nil {
@@ -180,21 +246,27 @@ func (m *Machine) apply(
 				return nil, err
 			}
 		}
-		if !escalate && !CanTransition(current.State, to) {
+		if !escalate && !strengthen && !CanTransition(current.State, to) {
 			return nil, transitionError(current.State, to)
 		}
 
+		// A reclamation without a recorded reason would project to an
+		// undecidable value, so no entry point may create one. Reporting a
+		// blocked deletion always needs its reason, even inside a reclamation.
+		if reclaimStates[to] && !reclaimStates[current.State] && !validOrigin(origin) {
+			return nil, ErrOriginRequired
+		}
+		if to == e2eestore.AttachmentStateRetentionBlocked && !validOrigin(origin) {
+			return nil, ErrOriginRequired
+		}
+
 		next := *current
-		next.State = to
+		if !strengthen {
+			next.State = to
+		}
 		next.LifecycleVersion = current.LifecycleVersion + 1
 		next.UpdatedAt = m.now()
-		if to == e2eestore.AttachmentStateRetentionBlocked {
-			next.RetentionOrigin = origin
-		} else {
-			// Leaving RETENTION_BLOCKED clears the reason, so a stale origin can
-			// never be read as the reason of a later block.
-			next.RetentionOrigin = e2eestore.AttachmentRetentionOriginUnspecified
-		}
+		next.ReclaimOrigin = nextOrigin
 
 		if err := m.store.UpdateObjectState(ctx, &next); err != nil {
 			if errors.Is(err, e2eestore.ErrConflict) {
@@ -202,7 +274,7 @@ func (m *Machine) apply(
 			}
 			return nil, err
 		}
-		return &Result{Object: &next, Changed: true}, nil
+		return &Result{Object: &next, Changed: true, AlreadyRequested: strengthen}, nil
 	}
 	return nil, ErrExhausted
 }

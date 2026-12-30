@@ -30,35 +30,73 @@ const (
 )
 
 // TestProjectionMatchesTheReviewedTable pins the mapping of
-// docs/protocol/attachment-lifecycle.md section 5.
+// docs/protocol/attachment-lifecycle.md section 5, including the reclaim
+// origin.
 func TestProjectionMatchesTheReviewedTable(t *testing.T) {
-	unspecifiedOrigin := e2eestore.AttachmentRetentionOriginUnspecified
+	noOrigin := e2eestore.AttachmentReclaimOriginUnspecified
+	storage := e2eestore.AttachmentReclaimOriginStorageExpiry
+	destruction := e2eestore.AttachmentReclaimOriginDestruction
+
 	cases := []struct {
 		state  e2eestore.AttachmentState
-		origin e2eestore.AttachmentRetentionOrigin
+		origin e2eestore.AttachmentReclaimOrigin
 		want   pbattachment.AttachmentRemoteAvailability
 	}{
-		{e2eestore.AttachmentStatePendingUpload, unspecifiedOrigin, unspecified},
-		{e2eestore.AttachmentStateUploading, unspecifiedOrigin, unspecified},
-		{e2eestore.AttachmentStateUploaded, unspecifiedOrigin, unspecified},
-		{e2eestore.AttachmentStateOrphaned, unspecifiedOrigin, unspecified},
-		{e2eestore.AttachmentStateBound, unspecifiedOrigin, available},
-		{e2eestore.AttachmentStateActive, unspecifiedOrigin, available},
-		{e2eestore.AttachmentStateExpired, unspecifiedOrigin, expired},
-		{e2eestore.AttachmentStateDeletePending, unspecifiedOrigin, pending},
-		{e2eestore.AttachmentStateDeleting, unspecifiedOrigin, pending},
-		{e2eestore.AttachmentStateDeleteFailed, unspecifiedOrigin, pending},
-		{e2eestore.AttachmentStateDeleted, unspecifiedOrigin, destroyed},
-		{e2eestore.AttachmentStateRetentionBlocked, e2eestore.AttachmentRetentionOriginStorageExpiry, expired},
-		{e2eestore.AttachmentStateRetentionBlocked, e2eestore.AttachmentRetentionOriginDestroyRequest, pending},
-		// An unknown origin must refuse a download, never grant one.
-		{e2eestore.AttachmentStateRetentionBlocked, unspecifiedOrigin, pending},
-		// An unknown state must refuse a download, never grant one.
-		{e2eestore.AttachmentStateUnspecified, unspecifiedOrigin, unspecified},
+		// Not visible to a receiver yet.
+		{e2eestore.AttachmentStatePendingUpload, noOrigin, unspecified},
+		{e2eestore.AttachmentStateUploaded, noOrigin, unspecified},
+		{e2eestore.AttachmentStateUploading, noOrigin, unspecified},
+		{e2eestore.AttachmentStateOrphaned, noOrigin, unspecified},
+		// Downloadable.
+		{e2eestore.AttachmentStateBound, noOrigin, available},
+		{e2eestore.AttachmentStateActive, noOrigin, available},
+		{e2eestore.AttachmentStateExpired, noOrigin, expired},
+		// A destruction.
+		{e2eestore.AttachmentStateDeletePending, destruction, pending},
+		{e2eestore.AttachmentStateDeleting, destruction, pending},
+		{e2eestore.AttachmentStateDeleteFailed, destruction, pending},
+		{e2eestore.AttachmentStateRetentionBlocked, destruction, pending},
+		{e2eestore.AttachmentStateDeleted, destruction, destroyed},
+		// A server storage expiry reclaims only the remote copy.
+		{e2eestore.AttachmentStateDeletePending, storage, expired},
+		{e2eestore.AttachmentStateDeleting, storage, expired},
+		{e2eestore.AttachmentStateDeleteFailed, storage, expired},
+		{e2eestore.AttachmentStateRetentionBlocked, storage, expired},
+		{e2eestore.AttachmentStateDeleted, storage, expired},
+		// An unknown origin must refuse a download and must never look like a
+		// storage expiry.
+		{e2eestore.AttachmentStateDeletePending, noOrigin, pending},
+		{e2eestore.AttachmentStateRetentionBlocked, noOrigin, pending},
+		{e2eestore.AttachmentStateDeleted, noOrigin, destroyed},
+		// An unknown state must refuse a download.
+		{e2eestore.AttachmentStateUnspecified, noOrigin, unspecified},
 	}
 	for _, c := range cases {
 		if got := Project(c.state, c.origin); got != c.want {
 			t.Errorf("%s (origin %d): got %s, want %s", StateName(c.state), c.origin, got, c.want)
+		}
+	}
+}
+
+// TestAStorageExpiryReclamationNeverRequiresALocalDestruction is the rule that
+// keeps the three lifetimes apart: reclaiming the remote copy after a server
+// storage expiry must never tell a client to destroy what it already downloaded.
+func TestAStorageExpiryReclamationNeverRequiresALocalDestruction(t *testing.T) {
+	storage := e2eestore.AttachmentReclaimOriginStorageExpiry
+	destruction := e2eestore.AttachmentReclaimOriginDestruction
+	for _, state := range AllStates() {
+		if !reclaimStates[state] {
+			continue
+		}
+		got := Project(state, storage)
+		if RequiresLocalDestruction(got) {
+			t.Errorf("%s with a storage expiry projects to %s, which would destroy a local copy", StateName(state), got)
+		}
+		if got == available {
+			t.Errorf("%s with a storage expiry must not be downloadable", StateName(state))
+		}
+		if !RequiresLocalDestruction(Project(state, destruction)) {
+			t.Errorf("%s: a destruction must oblige a client to destroy its controlled local copy", StateName(state))
 		}
 	}
 }
@@ -74,10 +112,10 @@ func TestProjectionNeverLeaksAnOperationalState(t *testing.T) {
 		pending:     true,
 		destroyed:   true,
 	}
-	origins := []e2eestore.AttachmentRetentionOrigin{
-		e2eestore.AttachmentRetentionOriginUnspecified,
-		e2eestore.AttachmentRetentionOriginStorageExpiry,
-		e2eestore.AttachmentRetentionOriginDestroyRequest,
+	origins := []e2eestore.AttachmentReclaimOrigin{
+		e2eestore.AttachmentReclaimOriginUnspecified,
+		e2eestore.AttachmentReclaimOriginStorageExpiry,
+		e2eestore.AttachmentReclaimOriginDestruction,
 	}
 	for _, state := range AllStates() {
 		for _, origin := range origins {
@@ -101,12 +139,15 @@ func TestProjectionNeverLeaksAnOperationalState(t *testing.T) {
 // TestDeleteFailedNeverRestoresADownload states the rule on its own, because it
 // is the one a retry loop is most likely to break.
 func TestDeleteFailedNeverRestoresADownload(t *testing.T) {
-	got := Project(e2eestore.AttachmentStateDeleteFailed, e2eestore.AttachmentRetentionOriginUnspecified)
-	if got != pending {
-		t.Errorf("DELETE_FAILED projected to %s, want PENDING_DELETION", got)
-	}
-	if AvailabilityGrantsDownload(got) {
-		t.Error("a failed physical deletion must not restore a download")
+	for _, origin := range []e2eestore.AttachmentReclaimOrigin{
+		e2eestore.AttachmentReclaimOriginUnspecified,
+		e2eestore.AttachmentReclaimOriginStorageExpiry,
+		e2eestore.AttachmentReclaimOriginDestruction,
+	} {
+		got := Project(e2eestore.AttachmentStateDeleteFailed, origin)
+		if AvailabilityGrantsDownload(got) {
+			t.Errorf("origin %d: a failed physical deletion must not restore a download", origin)
+		}
 	}
 }
 
@@ -124,12 +165,19 @@ func TestProjectObjectUsesThePersistedOrigin(t *testing.T) {
 	if got := ProjectObject(nil); got != unspecified {
 		t.Errorf("a nil record projected to %s", got)
 	}
-	blocked := &e2eestore.AttachmentObject{
-		State:           e2eestore.AttachmentStateRetentionBlocked,
-		RetentionOrigin: e2eestore.AttachmentRetentionOriginStorageExpiry,
+	blockedExpiry := &e2eestore.AttachmentObject{
+		State:         e2eestore.AttachmentStateRetentionBlocked,
+		ReclaimOrigin: e2eestore.AttachmentReclaimOriginStorageExpiry,
 	}
-	if got := ProjectObject(blocked); got != expired {
+	if got := ProjectObject(blockedExpiry); got != expired {
 		t.Errorf("a blocked storage expiry projected to %s, want EXPIRED", got)
+	}
+	blockedDestruction := &e2eestore.AttachmentObject{
+		State:         e2eestore.AttachmentStateRetentionBlocked,
+		ReclaimOrigin: e2eestore.AttachmentReclaimOriginDestruction,
+	}
+	if got := ProjectObject(blockedDestruction); got != pending {
+		t.Errorf("a blocked destruction projected to %s, want PENDING_DELETION", got)
 	}
 }
 

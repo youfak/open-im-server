@@ -26,16 +26,22 @@ import (
 // RETENTION_BLOCKED must never reach a client, so this function is the single
 // place that translates them (docs/protocol/attachment-lifecycle.md section 5).
 //
-// Two rules matter more than the rest:
+// The reclaim origin decides what a reclamation looks like to a client:
 //
-//   - DELETE_FAILED projects to PENDING_DELETION. A physical deletion that
-//     failed must never restore a download permission;
-//   - an unknown state, and a RETENTION_BLOCKED state with an unknown origin,
-//     project to the value that refuses a download.
+//   - a storage expiry reclaims only the REMOTE copy. Every state of that
+//     reclamation, including DELETED, still projects to EXPIRED, so a client
+//     keeps the copy it already downloaded and never destroys it;
+//   - a destruction projects to PENDING_DELETION and finally to DESTROYED, so a
+//     client destroys its controlled local copy.
+//
+// An unknown state, and an unknown origin, project to the value that refuses a
+// download.
 func Project(
 	state e2eestore.AttachmentState,
-	origin e2eestore.AttachmentRetentionOrigin,
+	origin e2eestore.AttachmentReclaimOrigin,
 ) pbattachment.AttachmentRemoteAvailability {
+	storageExpiry := origin == e2eestore.AttachmentReclaimOriginStorageExpiry
+
 	switch state {
 	case e2eestore.AttachmentStatePendingUpload,
 		e2eestore.AttachmentStateUploading,
@@ -49,17 +55,18 @@ func Project(
 		return pbattachment.AttachmentRemoteAvailability_ATTACHMENT_REMOTE_AVAILABILITY_EXPIRED
 	case e2eestore.AttachmentStateDeletePending,
 		e2eestore.AttachmentStateDeleting,
-		e2eestore.AttachmentStateDeleteFailed:
-		return pbattachment.AttachmentRemoteAvailability_ATTACHMENT_REMOTE_AVAILABILITY_PENDING_DELETION
-	case e2eestore.AttachmentStateDeleted:
-		return pbattachment.AttachmentRemoteAvailability_ATTACHMENT_REMOTE_AVAILABILITY_DESTROYED
-	case e2eestore.AttachmentStateRetentionBlocked:
-		if origin == e2eestore.AttachmentRetentionOriginStorageExpiry {
+		e2eestore.AttachmentStateDeleteFailed,
+		e2eestore.AttachmentStateRetentionBlocked:
+		if storageExpiry {
 			return pbattachment.AttachmentRemoteAvailability_ATTACHMENT_REMOTE_AVAILABILITY_EXPIRED
 		}
-		// A blocked destruction request, and an unknown origin, refuse a
-		// download.
+		// A destruction, and an unknown origin, refuse a download.
 		return pbattachment.AttachmentRemoteAvailability_ATTACHMENT_REMOTE_AVAILABILITY_PENDING_DELETION
+	case e2eestore.AttachmentStateDeleted:
+		if storageExpiry {
+			return pbattachment.AttachmentRemoteAvailability_ATTACHMENT_REMOTE_AVAILABILITY_EXPIRED
+		}
+		return pbattachment.AttachmentRemoteAvailability_ATTACHMENT_REMOTE_AVAILABILITY_DESTROYED
 	default:
 		return pbattachment.AttachmentRemoteAvailability_ATTACHMENT_REMOTE_AVAILABILITY_UNSPECIFIED
 	}
@@ -70,7 +77,7 @@ func ProjectObject(o *e2eestore.AttachmentObject) pbattachment.AttachmentRemoteA
 	if o == nil {
 		return pbattachment.AttachmentRemoteAvailability_ATTACHMENT_REMOTE_AVAILABILITY_UNSPECIFIED
 	}
-	return Project(o.State, o.RetentionOrigin)
+	return Project(o.State, o.ReclaimOrigin)
 }
 
 // AvailabilityGrantsDownload reports whether a projection allows a download
@@ -79,6 +86,23 @@ func ProjectObject(o *e2eestore.AttachmentObject) pbattachment.AttachmentRemoteA
 // message visibility and the object ownership.
 func AvailabilityGrantsDownload(a pbattachment.AttachmentRemoteAvailability) bool {
 	return a == pbattachment.AttachmentRemoteAvailability_ATTACHMENT_REMOTE_AVAILABILITY_AVAILABLE
+}
+
+// RequiresLocalDestruction reports whether a projection obliges a client to
+// destroy its controlled local copy.
+//
+// It is true only for a destruction: DESTROYED, and PENDING_DELETION for a
+// destruction that is still in flight. A server storage expiry never obliges a
+// client to destroy anything, which is why every state of a storage-expiry
+// reclamation projects to EXPIRED.
+func RequiresLocalDestruction(a pbattachment.AttachmentRemoteAvailability) bool {
+	switch a {
+	case pbattachment.AttachmentRemoteAvailability_ATTACHMENT_REMOTE_AVAILABILITY_PENDING_DELETION,
+		pbattachment.AttachmentRemoteAvailability_ATTACHMENT_REMOTE_AVAILABILITY_DESTROYED:
+		return true
+	default:
+		return false
+	}
 }
 
 // StorageLifetimeEnded reports whether the SERVER STORAGE lifetime of the object

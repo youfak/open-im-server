@@ -38,12 +38,16 @@ func newTestObjectWith(t *testing.T, store e2eestore.AttachmentStore, o *e2eesto
 }
 
 // applyTo runs the transition a test wants, using the entry point that carries
-// an origin when the target is RETENTION_BLOCKED.
+// an origin when the target is a reclamation state.
 func applyTo(ctx context.Context, m *Machine, id string, to e2eestore.AttachmentState) (*Result, error) {
-	if to == e2eestore.AttachmentStateRetentionBlocked {
-		return m.BlockDeletion(ctx, id, e2eestore.AttachmentRetentionOriginStorageExpiry)
+	switch to {
+	case e2eestore.AttachmentStateRetentionBlocked:
+		return m.BlockDeletion(ctx, id, e2eestore.AttachmentReclaimOriginStorageExpiry)
+	case e2eestore.AttachmentStateDeletePending:
+		return m.RequestDelete(ctx, id)
+	default:
+		return m.Transition(ctx, id, to)
 	}
-	return m.Transition(ctx, id, to)
 }
 
 // TestEveryLegalTransitionIsAcceptedAndEveryOtherOneIsRefused walks the whole
@@ -63,6 +67,12 @@ func TestEveryLegalTransitionIsAcceptedAndEveryOtherOneIsRefused(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s: asking for the current state must succeed: %v", name, err)
 				}
+				if to == e2eestore.AttachmentStateRetentionBlocked || to == e2eestore.AttachmentStateDeletePending {
+					// Recording a missing origin on an object whose access is
+					// already revoked is a deliberate write, not a duplicate
+					// transition.
+					continue
+				}
 				if res.Changed {
 					t.Errorf("%s: asking for the current state must not write", name)
 				}
@@ -70,6 +80,21 @@ func TestEveryLegalTransitionIsAcceptedAndEveryOtherOneIsRefused(t *testing.T) {
 			}
 
 			res, err := applyTo(ctx, m, id, to)
+			if !CanTransition(from, to) && to == e2eestore.AttachmentStateDeletePending && deletionAlreadyRequested(from) {
+				// A repeated deletion request on an object whose access is already
+				// revoked is idempotent, not an error and not a transition.
+				if err != nil {
+					t.Errorf("%s: a repeated deletion request must not fail: %v", name, err)
+					continue
+				}
+				if res.Object.State != from {
+					t.Errorf("%s: a repeated deletion request must not change the state", name)
+				}
+				if res.Object.ReclaimOrigin != e2eestore.AttachmentReclaimOriginDestruction {
+					t.Errorf("%s: a destruction request must record the destruction origin", name)
+				}
+				continue
+			}
 			if CanTransition(from, to) {
 				if err != nil {
 					t.Errorf("%s: a legal transition was refused: %v", name, err)
@@ -149,14 +174,24 @@ func TestRepeatedDeleteRequestProducesNoSecondSideEffect(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: a repeated delete request must not fail: %v", StateName(state), err)
 		}
-		if res.Changed {
-			t.Errorf("%s: a repeated delete request must not write", StateName(state))
-		}
-		if !res.AlreadyRequested {
-			t.Errorf("%s: a repeated delete request must report AlreadyRequested", StateName(state))
-		}
 		if res.Object.State != state {
 			t.Errorf("%s: the state changed to %s", StateName(state), StateName(res.Object.State))
+		}
+		// The record of these objects carries no origin yet, so the first
+		// destruction request strengthens it without changing the state.
+		if res.Object.ReclaimOrigin != e2eestore.AttachmentReclaimOriginDestruction {
+			t.Errorf("%s: the destruction origin was not recorded", StateName(state))
+		}
+
+		again, err := m.RequestDelete(ctx, id)
+		if err != nil {
+			t.Fatalf("%s: a second delete request must not fail: %v", StateName(state), err)
+		}
+		if again.Changed {
+			t.Errorf("%s: a second delete request must not write", StateName(state))
+		}
+		if !again.AlreadyRequested {
+			t.Errorf("%s: a second delete request must report AlreadyRequested", StateName(state))
 		}
 	}
 
@@ -227,7 +262,7 @@ func TestBlockedDeletionNeedsAnOrigin(t *testing.T) {
 	newTestObject(t, store, "obj", e2eestore.AttachmentStateDeletePending)
 	m := newTestMachine(store)
 
-	if _, err := m.BlockDeletion(ctx, "obj", e2eestore.AttachmentRetentionOriginUnspecified); !errors.Is(err, ErrOriginRequired) {
+	if _, err := m.BlockDeletion(ctx, "obj", e2eestore.AttachmentReclaimOriginUnspecified); !errors.Is(err, ErrOriginRequired) {
 		t.Errorf("BlockDeletion without an origin: got %v, want ErrOriginRequired", err)
 	}
 	if _, err := m.Transition(ctx, "obj", e2eestore.AttachmentStateRetentionBlocked); !errors.Is(err, ErrOriginRequired) {
@@ -309,7 +344,7 @@ func TestStateAndBlockedOriginSurviveANewMachine(t *testing.T) {
 	newTestObject(t, store, "obj", e2eestore.AttachmentStateDeletePending)
 
 	first := newTestMachine(store)
-	if _, err := first.BlockDeletion(ctx, "obj", e2eestore.AttachmentRetentionOriginStorageExpiry); err != nil {
+	if _, err := first.BlockDeletion(ctx, "obj", e2eestore.AttachmentReclaimOriginStorageExpiry); err != nil {
 		t.Fatalf("block deletion: %v", err)
 	}
 
@@ -323,16 +358,18 @@ func TestStateAndBlockedOriginSurviveANewMachine(t *testing.T) {
 	if stored.State != e2eestore.AttachmentStateRetentionBlocked {
 		t.Fatalf("persisted state is %s, want RETENTION_BLOCKED", StateName(stored.State))
 	}
-	if stored.RetentionOrigin != e2eestore.AttachmentRetentionOriginStorageExpiry {
-		t.Fatalf("the blocked origin did not survive: %d", stored.RetentionOrigin)
+	if stored.ReclaimOrigin != e2eestore.AttachmentReclaimOriginStorageExpiry {
+		t.Fatalf("the blocked origin did not survive: %d", stored.ReclaimOrigin)
 	}
 
 	res, err := second.Transition(ctx, "obj", e2eestore.AttachmentStateDeleting)
 	if err != nil {
 		t.Fatalf("a restarted machine must continue from the persisted state: %v", err)
 	}
-	if res.Object.RetentionOrigin != e2eestore.AttachmentRetentionOriginUnspecified {
-		t.Error("leaving RETENTION_BLOCKED must clear the origin")
+	// The origin is carried through the whole reclamation, so the projection of
+	// every later state stays decidable.
+	if res.Object.ReclaimOrigin != e2eestore.AttachmentReclaimOriginStorageExpiry {
+		t.Error("the origin must be carried into DELETING")
 	}
 }
 
@@ -344,29 +381,29 @@ func TestBlockedOriginEscalates(t *testing.T) {
 	newTestObject(t, store, "obj", e2eestore.AttachmentStateDeletePending)
 	m := newTestMachine(store)
 
-	if _, err := m.BlockDeletion(ctx, "obj", e2eestore.AttachmentRetentionOriginStorageExpiry); err != nil {
+	if _, err := m.BlockDeletion(ctx, "obj", e2eestore.AttachmentReclaimOriginStorageExpiry); err != nil {
 		t.Fatalf("block a storage expiry: %v", err)
 	}
-	res, err := m.BlockDeletion(ctx, "obj", e2eestore.AttachmentRetentionOriginDestroyRequest)
+	res, err := m.BlockDeletion(ctx, "obj", e2eestore.AttachmentReclaimOriginDestruction)
 	if err != nil {
 		t.Fatalf("block a destruction request: %v", err)
 	}
 	if !res.Changed {
 		t.Fatal("a stronger origin must be written")
 	}
-	if res.Object.RetentionOrigin != e2eestore.AttachmentRetentionOriginDestroyRequest {
-		t.Fatalf("origin is %d, want DestroyRequest", res.Object.RetentionOrigin)
+	if res.Object.ReclaimOrigin != e2eestore.AttachmentReclaimOriginDestruction {
+		t.Fatalf("origin is %d, want Destruction", res.Object.ReclaimOrigin)
 	}
 
 	// A weaker origin must not overwrite the stronger one.
-	again, err := m.BlockDeletion(ctx, "obj", e2eestore.AttachmentRetentionOriginStorageExpiry)
+	again, err := m.BlockDeletion(ctx, "obj", e2eestore.AttachmentReclaimOriginStorageExpiry)
 	if err != nil {
 		t.Fatalf("repeat a weaker block: %v", err)
 	}
 	if again.Changed {
 		t.Error("a weaker origin must not be written")
 	}
-	if again.Object.RetentionOrigin != e2eestore.AttachmentRetentionOriginDestroyRequest {
+	if again.Object.ReclaimOrigin != e2eestore.AttachmentReclaimOriginDestruction {
 		t.Error("a weaker origin overwrote the stronger one")
 	}
 }
@@ -431,6 +468,22 @@ func TestStaleWriteCannotResurrectADeletedObject(t *testing.T) {
 
 	for _, to := range AllStates() {
 		if to == e2eestore.AttachmentStateDeleted {
+			continue
+		}
+		if to == e2eestore.AttachmentStateDeletePending {
+			// A repeated deletion request on a deleted object is not an error:
+			// it finds access already revoked and does nothing.
+			res, err := m.RequestDelete(ctx, "obj")
+			if err != nil {
+				t.Errorf("DELETED -> DELETE_PENDING: a repeated request must not fail: %v", err)
+				continue
+			}
+			if res.Object.State != e2eestore.AttachmentStateDeleted {
+				t.Errorf("DELETED -> DELETE_PENDING: a request must not move a deleted object")
+			}
+			if res.Object.ReclaimOrigin != e2eestore.AttachmentReclaimOriginDestruction {
+				t.Errorf("DELETED -> DELETE_PENDING: the destruction origin must be recorded")
+			}
 			continue
 		}
 		if _, err := applyTo(ctx, m, "obj", to); !errors.Is(err, ErrIllegalTransition) {

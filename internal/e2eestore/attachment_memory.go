@@ -169,7 +169,7 @@ func (m *AttachmentMemory) UpdateObjectState(ctx context.Context, o *AttachmentO
 	}
 	next := cloneAttachmentObject(existing)
 	next.State = o.State
-	next.RetentionOrigin = o.RetentionOrigin
+	next.ReclaimOrigin = o.ReclaimOrigin
 	next.StorageExpiresAt = o.StorageExpiresAt
 	next.AttachmentDestroyAt = o.AttachmentDestroyAt
 	next.UnreferencedExpiresAt = o.UnreferencedExpiresAt
