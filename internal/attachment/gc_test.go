@@ -85,6 +85,15 @@ func newPlainDeleteProvider(engine string) *fakeProvider {
 
 func (f *fakeProvider) Engine() string { return f.engine }
 
+// bucketBoundProvider makes a fake adapter bound to exactly one bucket, so the
+// collector has to confirm the bucket recorded on the object.
+type bucketBoundProvider struct {
+	*fakeProvider
+	bucket string
+}
+
+func (b *bucketBoundProvider) Bucket() string { return b.bucket }
+
 func (f *fakeProvider) Capabilities() map[objstore.Capability]bool { return f.caps }
 
 func (f *fakeProvider) Supports(c objstore.Capability) bool { return f.caps[c] }
@@ -464,6 +473,83 @@ func TestAnUnknownProviderBlocksInsteadOfDeleting(t *testing.T) {
 	}
 	if len(provider.deletedObjects) != 0 || len(provider.deletedVersions) != 0 {
 		t.Fatal("nothing may be deleted for an unknown provider")
+	}
+}
+
+// TestABucketMismatchIsNeverDeleted pins that an adapter bound to one bucket is
+// never used for an object that records another bucket, or for a record that
+// does not name its bucket at all.
+func TestABucketMismatchIsNeverDeleted(t *testing.T) {
+	ctx := context.Background()
+	provider := newFullProvider("minio")
+	store := e2eestore.NewAttachmentMemory()
+	manager := newTestManager(store)
+	executor := NewExecutor(store, ProviderSet{
+		"minio": &bucketBoundProvider{fakeProvider: provider, bucket: "other-bucket"},
+	})
+	worker := NewWorker(manager, executor, store, NopLogger{}, nil, func() int64 { return 2_000 })
+	newGCObject(t, store, "obj-1", provider.engine)
+	provider.versions["objects/obj-1"] = []objstore.ObjectVersion{
+		{Key: "objects/obj-1", VersionID: "v1", Size: 4096},
+	}
+	planDestruction(t, manager, "obj-1")
+
+	report, err := worker.RunDueTasks(ctx, 10)
+	if err != nil {
+		t.Fatalf("run due tasks: %v", err)
+	}
+	if report.Blocked != 1 || report.Completed != 0 {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if len(provider.deletedVersions) != 0 || len(provider.deletedObjects) != 0 {
+		t.Fatal("nothing may be deleted in a bucket the adapter is not bound to")
+	}
+}
+
+// versionLockedProvider reports one specific version as protected by an object
+// lock.
+type versionLockedProvider struct {
+	*fakeProvider
+	lockedVersion string
+}
+
+func (v *versionLockedProvider) ObjectLockBlocksVersionDelete(
+	_ context.Context, _, versionID string,
+) (bool, error) {
+	return versionID == v.lockedVersion, nil
+}
+
+// TestALockedVersionBlocksBeforeAnythingIsRemoved pins that every version is
+// checked before any of them is removed: a locked version must not leave a
+// half-reclaimed object behind.
+func TestALockedVersionBlocksBeforeAnythingIsRemoved(t *testing.T) {
+	ctx := context.Background()
+	provider := newFullProvider("minio")
+	store := e2eestore.NewAttachmentMemory()
+	manager := newTestManager(store)
+	executor := NewExecutor(store, ProviderSet{
+		"minio": &versionLockedProvider{fakeProvider: provider, lockedVersion: "v0"},
+	})
+	worker := NewWorker(manager, executor, store, NopLogger{}, nil, func() int64 { return 2_000 })
+	newGCObject(t, store, "obj-1", provider.engine)
+	provider.versions["objects/obj-1"] = []objstore.ObjectVersion{
+		{Key: "objects/obj-1", VersionID: "v1", Size: 4096},
+		{Key: "objects/obj-1", VersionID: "v0", Size: 4096},
+	}
+	planDestruction(t, manager, "obj-1")
+
+	report, err := worker.RunDueTasks(ctx, 10)
+	if err != nil {
+		t.Fatalf("run due tasks: %v", err)
+	}
+	if report.Blocked != 1 || report.Completed != 0 {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if len(provider.deletedVersions) != 0 {
+		t.Fatalf("nothing may be removed while a version is locked: %v", provider.deletedVersions)
+	}
+	if len(provider.versions["objects/obj-1"]) != 2 {
+		t.Fatal("every version must survive a blocked reclamation")
 	}
 }
 

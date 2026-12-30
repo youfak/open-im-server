@@ -209,6 +209,28 @@ func blocked(ex *Execution, cause error) {
 	ex.Cause = cause
 }
 
+// versionLocked reports whether an object lock protects one specific version.
+//
+// An object lock protects a VERSION, not the key: on a versioned bucket a plain
+// delete only adds a delete marker and is allowed even while a version is
+// locked. A key-level answer is therefore not enough before a version is
+// removed. An adapter that cannot answer per version reports nothing here, and
+// the deletion is then decided by the provider.
+func versionLocked(ctx context.Context, lc objstore.Lifecycle, key, versionID string) (bool, error) {
+	checker, ok := lc.(objstore.VersionLockChecker)
+	if !ok {
+		return false, nil
+	}
+	locked, err := checker.ObjectLockBlocksVersionDelete(ctx, key, versionID)
+	if err != nil {
+		if errors.Is(err, objstore.ErrUnsupported) {
+			return false, nil
+		}
+		return false, err
+	}
+	return locked, nil
+}
+
 func missingCapability(c objstore.Capability) error {
 	return fmt.Errorf("%w: %s", ErrCapabilityMissing, c)
 }
@@ -249,6 +271,16 @@ func (e *Executor) Execute(ctx context.Context, task *e2eestore.AttachmentDelete
 	if !ok || lc == nil {
 		blocked(&ex, fmt.Errorf("%w: %s", ErrProviderUnknown, o.Provider))
 		return ex
+	}
+	// An adapter bound to one bucket must never be used for an object that
+	// records another bucket, or for a record that does not name its bucket at
+	// all. Deleting in the wrong bucket is irreversible.
+	if namer, ok := lc.(objstore.BucketNamer); ok {
+		if o.Bucket == "" || namer.Bucket() != o.Bucket {
+			blocked(&ex, fmt.Errorf("%w: object bucket %q, adapter bucket %q",
+				objstore.ErrBucketMismatch, o.Bucket, namer.Bucket()))
+			return ex
+		}
 	}
 	switch task.Target {
 	case e2eestore.AttachmentDeleteTargetObject:
@@ -300,6 +332,8 @@ func (e *Executor) deleteObject(
 			blocked(ex, missingCapability(objstore.CapabilityDeleteObjectVersion))
 			return
 		}
+		// Every version is checked before any of them is removed, so a locked
+		// version never leaves a half-reclaimed object behind.
 		for _, v := range versions {
 			if v.VersionID == "" {
 				// A listed version that cannot be addressed must not be
@@ -309,6 +343,17 @@ func (e *Executor) deleteObject(
 					ErrCapabilityMissing))
 				return
 			}
+			locked, err := versionLocked(ctx, lc, o.ObjectKey, v.VersionID)
+			if err != nil {
+				retry(ex, err)
+				return
+			}
+			if locked {
+				blocked(ex, ErrObjectLocked)
+				return
+			}
+		}
+		for _, v := range versions {
 			if err := lc.DeleteObjectVersion(ctx, o.ObjectKey, v.VersionID); err != nil {
 				if errors.Is(err, objstore.ErrUnsupported) {
 					blocked(ex, missingCapability(objstore.CapabilityDeleteObjectVersion))
@@ -375,6 +420,15 @@ func (e *Executor) deleteVersion(
 	}
 	if !lc.Supports(objstore.CapabilityDeleteObjectVersion) {
 		blocked(ex, missingCapability(objstore.CapabilityDeleteObjectVersion))
+		return
+	}
+	locked, err := versionLocked(ctx, lc, o.ObjectKey, task.TargetVersionID)
+	if err != nil {
+		retry(ex, err)
+		return
+	}
+	if locked {
+		blocked(ex, ErrObjectLocked)
 		return
 	}
 	if err := lc.DeleteObjectVersion(ctx, o.ObjectKey, task.TargetVersionID); err != nil {
