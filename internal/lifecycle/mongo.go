@@ -1,0 +1,376 @@
+// Copyright © 2023 OpenIM. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package lifecycle
+
+import (
+	"context"
+	"errors"
+
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
+)
+
+// Collection names of the deletion ledger. They are deliberately separate
+// from the message collections: a tombstone never carries the original body
+// or an attachment secret.
+const (
+	tombstoneCollection = "lifecycle_tombstone"
+	operationCollection = "lifecycle_operation"
+	metaCollection      = "lifecycle_meta"
+	metaLedgerID        = "ledger"
+)
+
+type tombstoneDoc struct {
+	ConversationID string   `bson:"conversation_id"`
+	Seq            int64    `bson:"seq"`
+	ServerMsgID    string   `bson:"server_msg_id"`
+	Scope          int32    `bson:"scope"`
+	VisibleTo      []string `bson:"visible_to,omitempty"`
+	Reason         int32    `bson:"reason"`
+	DeleteVersion  int64    `bson:"delete_version"`
+	DeletedAt      int64    `bson:"deleted_at"`
+}
+
+type operationDoc struct {
+	OperationID   string `bson:"operation_id"`
+	Fingerprint   string `bson:"fingerprint"`
+	DeleteVersion int64  `bson:"delete_version"`
+	CreatedAt     int64  `bson:"created_at"`
+}
+
+type metaDoc struct {
+	ID             string `bson:"_id"`
+	Version        int64  `bson:"version"`
+	OldestRetained int64  `bson:"oldest_retained"`
+}
+
+// MongoStore is the production Store. It must behave exactly like
+// MemoryStore: the rules are asserted against the in-memory implementation
+// and deployments run this one.
+type MongoStore struct {
+	tombstones *mongo.Collection
+	operations *mongo.Collection
+	meta       *mongo.Collection
+}
+
+var _ Store = (*MongoStore)(nil)
+
+// NewMongoStore prepares the collections and their indexes.
+func NewMongoStore(db *mongo.Database) (*MongoStore, error) {
+	if db == nil {
+		return nil, ErrInvalidArgument
+	}
+	s := &MongoStore{
+		tombstones: db.Collection(tombstoneCollection),
+		operations: db.Collection(operationCollection),
+		meta:       db.Collection(metaCollection),
+	}
+	ctx := context.Background()
+	if _, err := s.tombstones.Indexes().CreateMany(ctx, []mongo.IndexModel{
+		{Keys: bson.D{{Key: "conversation_id", Value: 1}, {Key: "seq", Value: 1}}},
+		{Keys: bson.D{{Key: "conversation_id", Value: 1}, {Key: "delete_version", Value: 1}}},
+		{Keys: bson.D{{Key: "delete_version", Value: 1}}},
+	}); err != nil {
+		return nil, err
+	}
+	// The operation identifier is the idempotency key, so it must be unique.
+	if _, err := s.operations.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys:    bson.D{{Key: "operation_id", Value: 1}},
+		Options: options.Index().SetUnique(true),
+	}); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func toDoc(t Tombstone) tombstoneDoc {
+	return tombstoneDoc{
+		ConversationID: t.ConversationID,
+		Seq:            t.Seq,
+		ServerMsgID:    t.ServerMsgID,
+		Scope:          int32(t.Scope),
+		VisibleTo:      t.VisibleTo,
+		Reason:         int32(t.Reason),
+		DeleteVersion:  t.DeleteVersion,
+		DeletedAt:      t.DeletedAt,
+	}
+}
+
+func fromDoc(d tombstoneDoc) Tombstone {
+	return Tombstone{
+		ConversationID: d.ConversationID,
+		Seq:            d.Seq,
+		ServerMsgID:    d.ServerMsgID,
+		Scope:          Scope(d.Scope),
+		VisibleTo:      d.VisibleTo,
+		Reason:         Reason(d.Reason),
+		DeleteVersion:  d.DeleteVersion,
+		DeletedAt:      d.DeletedAt,
+	}
+}
+
+// readMeta returns the ledger counters. A missing ledger means nothing was
+// ever recorded, and the retention window starts at one.
+func (s *MongoStore) readMeta(ctx context.Context) (metaDoc, error) {
+	var doc metaDoc
+	err := s.meta.FindOne(ctx, bson.M{"_id": metaLedgerID}).Decode(&doc)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return metaDoc{ID: metaLedgerID, OldestRetained: 1}, nil
+	}
+	if err != nil {
+		return metaDoc{}, err
+	}
+	if doc.OldestRetained <= 0 {
+		doc.OldestRetained = 1
+	}
+	return doc, nil
+}
+
+// nextVersion allocates the next delete version. A version is never reused
+// and never decreases; a gap is possible when an operation is rolled back.
+func (s *MongoStore) nextVersion(ctx context.Context) (int64, error) {
+	opts := options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After)
+	var doc metaDoc
+	err := s.meta.FindOneAndUpdate(ctx,
+		bson.M{"_id": metaLedgerID},
+		bson.M{"$inc": bson.M{"version": 1}, "$setOnInsert": bson.M{"oldest_retained": 1}},
+		opts).Decode(&doc)
+	if err != nil {
+		return 0, err
+	}
+	return doc.Version, nil
+}
+
+// replay returns the recorded result of an operation identifier.
+func (s *MongoStore) replay(ctx context.Context, op Operation, fingerprint string) (Result, bool, error) {
+	var rec operationDoc
+	err := s.operations.FindOne(ctx, bson.M{"operation_id": op.OperationID}).Decode(&rec)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return Result{}, false, nil
+	}
+	if err != nil {
+		return Result{}, false, err
+	}
+	if rec.Fingerprint != fingerprint {
+		return Result{}, false, ErrOperationConflict
+	}
+	return Result{
+		DeleteVersion: rec.DeleteVersion,
+		Tombstones:    copyTombstones(op.tombstonesFor(rec.DeleteVersion)),
+		Duplicate:     true,
+	}, true, nil
+}
+
+// Append implements Store.
+//
+// The operation record is written before the tombstones, because an
+// operation record without its tombstones would make a replay report
+// success for a deletion that never happened. If the tombstones cannot be
+// written, both are removed again, so a failed operation writes nothing
+// that a later replay could mistake for a completed deletion.
+func (s *MongoStore) Append(ctx context.Context, op Operation) (Result, error) {
+	if err := op.Validate(); err != nil {
+		return Result{}, err
+	}
+	fingerprint := op.fingerprint()
+	if res, ok, err := s.replay(ctx, op, fingerprint); err != nil {
+		return Result{}, err
+	} else if ok {
+		return res, nil
+	}
+
+	version, err := s.nextVersion(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	rec := operationDoc{
+		OperationID:   op.OperationID,
+		Fingerprint:   fingerprint,
+		DeleteVersion: version,
+		CreatedAt:     op.NowMs,
+	}
+	if _, err := s.operations.InsertOne(ctx, rec); err != nil {
+		if mongo.IsDuplicateKeyError(err) {
+			// A concurrent request already recorded this operation identifier.
+			res, ok, replayErr := s.replay(ctx, op, fingerprint)
+			if replayErr != nil {
+				return Result{}, replayErr
+			}
+			if ok {
+				return res, nil
+			}
+		}
+		return Result{}, err
+	}
+
+	tombstones := op.tombstonesFor(version)
+	docs := make([]interface{}, 0, len(tombstones))
+	for _, t := range tombstones {
+		docs = append(docs, toDoc(t))
+	}
+	if len(docs) > 0 {
+		if _, err := s.tombstones.InsertMany(ctx, docs); err != nil {
+			_, _ = s.tombstones.DeleteMany(ctx, bson.M{"delete_version": version})
+			_, _ = s.operations.DeleteOne(ctx, bson.M{"operation_id": op.OperationID})
+			return Result{}, err
+		}
+	}
+	return Result{DeleteVersion: version, Tombstones: copyTombstones(tombstones)}, nil
+}
+
+// Hidden implements Store. On any error the caller must not treat a message
+// as visible.
+func (s *MongoStore) Hidden(ctx context.Context, conversationID string, userID string, seqs []int64) (map[int64]bool, error) {
+	if conversationID == "" || userID == "" {
+		return nil, ErrInvalidArgument
+	}
+	for _, seq := range seqs {
+		if seq <= 0 {
+			return nil, ErrInvalidArgument
+		}
+	}
+	hidden := make(map[int64]bool, len(seqs))
+	if len(seqs) == 0 {
+		return hidden, nil
+	}
+	cur, err := s.tombstones.Find(ctx, bson.M{
+		"conversation_id": conversationID,
+		"seq":             bson.M{"$in": seqs},
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	for cur.Next(ctx) {
+		var d tombstoneDoc
+		if err := cur.Decode(&d); err != nil {
+			return nil, err
+		}
+		if fromDoc(d).Hides(userID) {
+			hidden[d.Seq] = true
+		}
+	}
+	if err := cur.Err(); err != nil {
+		return nil, err
+	}
+	return hidden, nil
+}
+
+// List implements Store. A page never splits one version.
+func (s *MongoStore) List(ctx context.Context, conversationID string, userID string, sinceDeleteVersion int64, limit int) (Page, error) {
+	if conversationID == "" || userID == "" {
+		return Page{}, ErrInvalidArgument
+	}
+	if sinceDeleteVersion < 0 {
+		return Page{}, ErrInvalidArgument
+	}
+	if limit <= 0 || limit > MaxPageLimit {
+		return Page{}, ErrInvalidArgument
+	}
+	meta, err := s.readMeta(ctx)
+	if err != nil {
+		return Page{}, err
+	}
+	page := Page{
+		DeleteVersion:     sinceDeleteVersion,
+		NextSince:         sinceDeleteVersion,
+		NeedsFullSnapshot: sinceDeleteVersion+1 < meta.OldestRetained,
+	}
+	opts := options.Find().SetSort(bson.D{{Key: "delete_version", Value: 1}, {Key: "seq", Value: 1}})
+	cur, err := s.tombstones.Find(ctx, bson.M{
+		"conversation_id": conversationID,
+		"delete_version":  bson.M{"$gt": sinceDeleteVersion},
+	}, opts)
+	if err != nil {
+		return Page{}, err
+	}
+	defer cur.Close(ctx)
+
+	var versions []int64
+	grouped := make(map[int64][]Tombstone)
+	for cur.Next(ctx) {
+		var d tombstoneDoc
+		if err := cur.Decode(&d); err != nil {
+			return Page{}, err
+		}
+		t := fromDoc(d)
+		if !t.Hides(userID) {
+			continue
+		}
+		if _, seen := grouped[t.DeleteVersion]; !seen {
+			versions = append(versions, t.DeleteVersion)
+		}
+		grouped[t.DeleteVersion] = append(grouped[t.DeleteVersion], t)
+	}
+	if err := cur.Err(); err != nil {
+		return Page{}, err
+	}
+
+	for i, version := range versions {
+		group := grouped[version]
+		// A version larger than the limit is still returned whole.
+		if len(page.Tombstones) > 0 && len(page.Tombstones)+len(group) > limit {
+			page.HasMore = true
+			break
+		}
+		page.Tombstones = append(page.Tombstones, group...)
+		page.DeleteVersion = version
+		page.NextSince = version
+		if i == len(versions)-1 {
+			page.HasMore = false
+		}
+	}
+	return page, nil
+}
+
+// CurrentVersion implements Store.
+func (s *MongoStore) CurrentVersion(ctx context.Context) (int64, error) {
+	meta, err := s.readMeta(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return meta.Version, nil
+}
+
+// Compact implements Store. The window only moves forward and an operation
+// record is never removed, because removing one would let a replayed
+// operation write a second tombstone for the same deletion.
+func (s *MongoStore) Compact(ctx context.Context, keepFromVersion int64) (int, error) {
+	if keepFromVersion < 0 {
+		return 0, ErrInvalidArgument
+	}
+	meta, err := s.readMeta(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if keepFromVersion > meta.Version+1 {
+		return 0, ErrInvalidArgument
+	}
+	if keepFromVersion <= meta.OldestRetained {
+		return 0, nil
+	}
+	res, err := s.tombstones.DeleteMany(ctx, bson.M{"delete_version": bson.M{"$lt": keepFromVersion}})
+	if err != nil {
+		return 0, err
+	}
+	if _, err := s.meta.UpdateOne(ctx,
+		bson.M{"_id": metaLedgerID},
+		bson.M{"$max": bson.M{"oldest_retained": keepFromVersion}},
+	); err != nil {
+		return 0, err
+	}
+	return int(res.DeletedCount), nil
+}
