@@ -127,6 +127,57 @@ func (s *MemoryStore) Hidden(_ context.Context, conversationID string, userID st
 	return hidden, nil
 }
 
+// HiddenForEveryone implements Store.
+func (s *MemoryStore) HiddenForEveryone(_ context.Context, conversationID string, seqs []int64) (map[int64]bool, error) {
+	if conversationID == "" {
+		return nil, ErrInvalidArgument
+	}
+	for _, seq := range seqs {
+		if seq <= 0 {
+			return nil, ErrInvalidArgument
+		}
+	}
+	hidden := make(map[int64]bool, len(seqs))
+	if len(seqs) == 0 {
+		return hidden, nil
+	}
+	wanted := make(map[int64]struct{}, len(seqs))
+	for _, seq := range seqs {
+		wanted[seq] = struct{}{}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, t := range s.tombstones {
+		if t.ConversationID != conversationID {
+			continue
+		}
+		if _, ok := wanted[t.Seq]; !ok {
+			continue
+		}
+		if t.HidesEveryone() {
+			hidden[t.Seq] = true
+		}
+	}
+	for _, r := range s.ranges {
+		if r.ConversationID != conversationID {
+			continue
+		}
+		if !r.Valid() {
+			return nil, ErrUnreadableRecord
+		}
+		if !r.HidesEveryone() {
+			continue
+		}
+		for seq := range wanted {
+			if seq >= r.From && seq <= r.Through {
+				hidden[seq] = true
+			}
+		}
+	}
+	return hidden, nil
+}
+
 // List implements Store.
 func (s *MemoryStore) List(_ context.Context, conversationID string, userID string, sinceDeleteVersion int64, limit int) (Page, error) {
 	if conversationID == "" || userID == "" {

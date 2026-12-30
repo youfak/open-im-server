@@ -174,6 +174,16 @@ func (m *msgServer) SearchMessage(ctx context.Context, req *msg.SearchMessageReq
 	if total, chatLogs, err = m.MsgDatabase.SearchMessage(ctx, req); err != nil {
 		return nil, err
 	}
+	// An administrative search has no user view of its own. It must not
+	// return a message that was deleted for everybody, and it must not
+	// decide another account private deletion.
+	//
+	// ChatLogsNum stays the database match count: it is filtered after the
+	// database page, so it may count messages that are no longer returned.
+	chatLogs, err = m.filterSearchedForEveryone(ctx, chatLogs)
+	if err != nil {
+		return nil, err
+	}
 
 	var (
 		sendIDs  []string

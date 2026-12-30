@@ -22,7 +22,9 @@ import (
 
 	"github.com/openimsdk/open-im-server/v3/internal/lifecycle"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/servererrs"
+	"github.com/openimsdk/open-im-server/v3/pkg/msgprocessor"
 	"github.com/openimsdk/protocol/constant"
+	pbmsg "github.com/openimsdk/protocol/msg"
 	"github.com/openimsdk/protocol/sdkws"
 	"github.com/openimsdk/tools/utils/timeutil"
 )
@@ -266,4 +268,95 @@ func (m *msgServer) lastVisibleBefore(ctx context.Context, source lastMessageSou
 		return newest, nil
 	}
 	return nil, nil
+}
+
+// filterHiddenForEveryone removes what a tombstone hides from every account.
+//
+// It is used by a caller that has no user view of its own, so it never
+// applies another account private deletion.
+func (m *msgServer) filterHiddenForEveryone(ctx context.Context, conversationID string, msgs []*sdkws.MsgData) ([]*sdkws.MsgData, error) {
+	if m.tombstones == nil {
+		return nil, servererrs.ErrInternalServer.WrapMsg("deletion evidence is not available")
+	}
+	if len(msgs) == 0 {
+		return msgs, nil
+	}
+	seqs := make([]int64, 0, len(msgs))
+	for _, msg := range msgs {
+		if msg != nil {
+			seqs = append(seqs, msg.Seq)
+		}
+	}
+	hidden, err := m.tombstones.HiddenForEveryone(ctx, conversationID, seqs)
+	if err != nil {
+		return nil, servererrs.ErrInternalServer.WrapMsg("deletion evidence could not be read")
+	}
+	out := make([]*sdkws.MsgData, 0, len(msgs))
+	for _, msg := range msgs {
+		if msg == nil || hidden[msg.Seq] {
+			continue
+		}
+		out = append(out, msg)
+	}
+	return out, nil
+}
+
+// filterSearchedForEveryone removes the search results a tombstone hides
+// from every account.
+//
+// An administrative search has no user view of its own: it must not return
+// a message that was deleted for everybody, and it must not decide another
+// account private deletion. The conversation of a result is derived the same
+// way the send path derives it, so the ledger is asked about the conversation
+// the message was stored under.
+//
+// A result whose conversation cannot be resolved cannot be checked at all,
+// so the whole request is refused instead of returning an unchecked result.
+func (m *msgServer) filterSearchedForEveryone(ctx context.Context, logs []*pbmsg.SearchedMsgData) ([]*pbmsg.SearchedMsgData, error) {
+	if len(logs) == 0 {
+		return logs, nil
+	}
+	conversationIDs := make([]string, 0, len(logs))
+	grouped := make(map[string][]*sdkws.MsgData)
+	for _, log := range logs {
+		if log == nil || log.MsgData == nil {
+			return nil, servererrs.ErrInternalServer.WrapMsg("a search result cannot be interpreted")
+		}
+		conversationID := msgprocessor.GetConversationIDByMsg(log.MsgData)
+		if conversationID == "" {
+			return nil, servererrs.ErrInternalServer.WrapMsg("a search result has no resolvable conversation")
+		}
+		if _, seen := grouped[conversationID]; !seen {
+			conversationIDs = append(conversationIDs, conversationID)
+		}
+		grouped[conversationID] = append(grouped[conversationID], log.MsgData)
+	}
+	hiddenByConversation := make(map[string]map[int64]bool, len(conversationIDs))
+	for _, conversationID := range conversationIDs {
+		msgs := grouped[conversationID]
+		visible, err := m.filterHiddenForEveryone(ctx, conversationID, msgs)
+		if err != nil {
+			return nil, err
+		}
+		visibleSeqs := make(map[int64]bool, len(visible))
+		for _, msg := range visible {
+			visibleSeqs[msg.Seq] = true
+		}
+		hidden := make(map[int64]bool, len(msgs))
+		for _, msg := range msgs {
+			if !visibleSeqs[msg.Seq] {
+				hidden[msg.Seq] = true
+			}
+		}
+		hiddenByConversation[conversationID] = hidden
+	}
+	out := make([]*pbmsg.SearchedMsgData, 0, len(logs))
+	for _, log := range logs {
+		conversationID := msgprocessor.GetConversationIDByMsg(log.MsgData)
+		if hiddenByConversation[conversationID][log.MsgData.Seq] {
+			continue
+		}
+		out = append(out, log)
+	}
+	return out, nil
 }

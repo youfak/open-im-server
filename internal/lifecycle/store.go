@@ -47,6 +47,17 @@ type Store interface {
 	// as visible.
 	Hidden(ctx context.Context, conversationID string, userID string, seqs []int64) (map[int64]bool, error)
 
+	// HiddenForEveryone reports which of the given sequences are removed from
+	// every account's view.
+	//
+	// A caller that has no user view of its own, such as an administrative
+	// search, must use this instead of Hidden: it must not receive a message
+	// that was deleted for everybody, and it must not decide another
+	// account's private deletion. An unknown scope hides for everyone. An
+	// empty sequence list returns an empty map. On any error the caller must
+	// not treat the message as visible.
+	HiddenForEveryone(ctx context.Context, conversationID string, seqs []int64) (map[int64]bool, error)
+
 	// List returns the tombstones userID has not applied yet, oldest first.
 	//
 	// Rules:

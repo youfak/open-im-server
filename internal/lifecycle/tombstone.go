@@ -145,6 +145,14 @@ func (t Tombstone) Hides(userID string) bool {
 	}
 }
 
+// HidesEveryone reports whether this record removes the message from every
+// account's view. A private deletion never does; an unknown scope does,
+// because a record that cannot be interpreted must never be read as
+// "still visible".
+func (t Tombstone) HidesEveryone() bool {
+	return t.Scope != ScopeForMe
+}
+
 // SeqRange is one inclusive sequence range. It exists because clearing a
 // history must not create one tombstone per message: a conversation with a
 // million messages would otherwise write a million records for one
@@ -205,6 +213,12 @@ func (r RangeTombstone) HidesUser(userID string) bool {
 	default:
 		return true
 	}
+}
+
+// HidesEveryone reports whether this record removes its range from every
+// account's view. A private clear never does; an unknown scope does.
+func (r RangeTombstone) HidesEveryone() bool {
+	return r.Scope != ScopeForMe
 }
 
 // Valid reports whether this record can be interpreted at all. An

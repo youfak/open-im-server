@@ -35,6 +35,10 @@ func (f failingStore) Hidden(context.Context, string, string, []int64) (map[int6
 	return nil, f.err
 }
 
+func (f failingStore) HiddenForEveryone(context.Context, string, []int64) (map[int64]bool, error) {
+	return nil, f.err
+}
+
 func (f failingStore) List(context.Context, string, string, int64, int) (lifecycle.Page, error) {
 	return lifecycle.Page{}, f.err
 }

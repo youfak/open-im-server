@@ -362,6 +362,73 @@ func (s *MongoStore) Hidden(ctx context.Context, conversationID string, userID s
 	return hidden, nil
 }
 
+// HiddenForEveryone implements Store. It answers for a caller that has no
+// user view of its own, so it never applies another account private
+// deletion. On any error the caller must not treat the message as visible.
+func (s *MongoStore) HiddenForEveryone(ctx context.Context, conversationID string, seqs []int64) (map[int64]bool, error) {
+	if conversationID == "" {
+		return nil, ErrInvalidArgument
+	}
+	for _, seq := range seqs {
+		if seq <= 0 {
+			return nil, ErrInvalidArgument
+		}
+	}
+	hidden := make(map[int64]bool, len(seqs))
+	if len(seqs) == 0 {
+		return hidden, nil
+	}
+	cur, err := s.tombstones.Find(ctx, bson.M{
+		"conversation_id": conversationID,
+		"seq":             bson.M{"$in": seqs},
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close(ctx)
+	for cur.Next(ctx) {
+		var d tombstoneDoc
+		if err := cur.Decode(&d); err != nil {
+			return nil, err
+		}
+		if fromDoc(d).HidesEveryone() {
+			hidden[d.Seq] = true
+		}
+	}
+	if err := cur.Err(); err != nil {
+		return nil, err
+	}
+	// Every range of the conversation is read and checked, exactly like
+	// MemoryStore, so a corrupt record cannot pass as visible.
+	rcur, err := s.ranges.Find(ctx, bson.M{"conversation_id": conversationID})
+	if err != nil {
+		return nil, err
+	}
+	defer rcur.Close(ctx)
+	for rcur.Next(ctx) {
+		var d rangeDoc
+		if err := rcur.Decode(&d); err != nil {
+			return nil, err
+		}
+		r := fromRangeDoc(d)
+		if !r.Valid() {
+			return nil, ErrUnreadableRecord
+		}
+		if !r.HidesEveryone() {
+			continue
+		}
+		for _, seq := range seqs {
+			if seq >= r.From && seq <= r.Through {
+				hidden[seq] = true
+			}
+		}
+	}
+	if err := rcur.Err(); err != nil {
+		return nil, err
+	}
+	return hidden, nil
+}
+
 // List implements Store. A page never splits one version.
 func (s *MongoStore) List(ctx context.Context, conversationID string, userID string, sinceDeleteVersion int64, limit int) (Page, error) {
 	if conversationID == "" || userID == "" {
