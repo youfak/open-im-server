@@ -78,3 +78,21 @@ temporaryGuestAllowed: false
 
 # Life of a single-use authorization challenge, in milliseconds.
 challengeTTLMs: 300000
+
+# Key package inventory (AGENTS.md section 36). A reached limit is refused,
+# never resolved by silently dropping stored material. 0 means "use the
+# built-in default", not "unlimited".
+maxKeyPackagesPerDevice: 200
+maxKeyPackagesPerUpload: 100
+maxKeyPackageBytes: 8192
+
+# Longest lifetime a package may declare, in milliseconds. Material that would
+# outlive it is refused instead of being kept indefinitely.
+maxKeyPackageTTLMs: 2592000000
+
+# Level below which a device should replenish. Reported in logs only.
+keyPackageLowWatermark: 10
+
+# Per-device request rate for the inventory.
+keyPackageUploadsPerMinute: 60
+keyPackageFetchesPerMinute: 120

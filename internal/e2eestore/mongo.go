@@ -36,6 +36,7 @@ const (
 	directoryCollectionName    = "e2ee_public_key_directory"
 	tokenBindingCollectionName = "e2ee_device_token_binding"
 	loginRecordCollectionName  = "e2ee_device_login_record"
+	keyPackageCollectionName   = "e2ee_key_package"
 	sequenceCollectionName     = "e2ee_sequence"
 
 	globalSequenceID = "global"
@@ -147,6 +148,28 @@ type loginRecordDoc struct {
 	AnomalyReason     string `bson:"anomaly_reason"`
 }
 
+type keyPackageDoc struct {
+	UserID                string `bson:"user_id"`
+	DeviceID              string `bson:"device_id"`
+	KeyPackageID          string `bson:"key_package_id"`
+	Protocol              string `bson:"protocol"`
+	CipherSuite           string `bson:"cipher_suite"`
+	OneTime               bool   `bson:"one_time"`
+	Material              []byte `bson:"material"`
+	IssuedAt              int64  `bson:"issued_at"`
+	ExpiresAt             int64  `bson:"expires_at"`
+	KeyVersion            int64  `bson:"key_version"`
+	Signature             []byte `bson:"signature"`
+	SignatureAlgorithm    int32  `bson:"signature_algorithm"`
+	SignatureInputVersion string `bson:"signature_input_version"`
+	TenantID              string `bson:"tenant_id"`
+	UploadedAt            int64  `bson:"uploaded_at"`
+	ClaimedByOperationID  string `bson:"claimed_by_operation_id"`
+	ClaimedByUserID       string `bson:"claimed_by_user_id"`
+	ClaimedByDeviceID     string `bson:"claimed_by_device_id"`
+	ClaimedAt             int64  `bson:"claimed_at"`
+}
+
 type sequenceDoc struct {
 	ID  string `bson:"_id"`
 	Seq int64  `bson:"seq"`
@@ -166,6 +189,7 @@ type Mongo struct {
 	directory     *mongo.Collection
 	tokenBindings *mongo.Collection
 	loginRecords  *mongo.Collection
+	keyPackages   *mongo.Collection
 	sequences     *mongo.Collection
 }
 
@@ -185,6 +209,7 @@ func NewMongo(db *mongo.Database) (*Mongo, error) {
 		directory:     db.Collection(directoryCollectionName),
 		tokenBindings: db.Collection(tokenBindingCollectionName),
 		loginRecords:  db.Collection(loginRecordCollectionName),
+		keyPackages:   db.Collection(keyPackageCollectionName),
 		sequences:     db.Collection(sequenceCollectionName),
 	}
 	ctx := context.Background()
@@ -231,6 +256,53 @@ func NewMongo(db *mongo.Database) (*Mongo, error) {
 	if err := createIndexes(ctx, m.loginRecords, mongo.IndexModel{
 		Keys: bson.D{{Key: "user_id", Value: 1}, {Key: "device_id", Value: 1}, {Key: "logged_in_at", Value: 1}},
 	}); err != nil {
+		return nil, err
+	}
+	if err := createIndexes(ctx, m.keyPackages,
+		// A re-uploaded or replayed package must never create a second copy
+		// of the same (user, device, keyPackageID) material.
+		mongo.IndexModel{
+			Keys:    bson.D{{Key: "user_id", Value: 1}, {Key: "device_id", Value: 1}, {Key: "key_package_id", Value: 1}},
+			Options: options.Index().SetUnique(true),
+		},
+		// One claim identity (requester user, requester device, operation ID)
+		// can be carried by at most one package. The partial filter keeps
+		// unclaimed packages (empty operation ID) out of the index, so only
+		// claimed ones compete for a claim identity.
+		mongo.IndexModel{
+			Keys: bson.D{
+				{Key: "claimed_by_user_id", Value: 1},
+				{Key: "claimed_by_device_id", Value: 1},
+				{Key: "claimed_by_operation_id", Value: 1},
+			},
+			Options: options.Index().
+				SetUnique(true).
+				SetPartialFilterExpression(bson.M{"claimed_by_operation_id": bson.M{"$gt": ""}}),
+		},
+		// Serves the claim selection: filter on user/device/protocol/suite/
+		// one-time/claimed state, sorted by uploaded_at then key_package_id.
+		mongo.IndexModel{
+			Keys: bson.D{
+				{Key: "user_id", Value: 1},
+				{Key: "device_id", Value: 1},
+				{Key: "protocol", Value: 1},
+				{Key: "cipher_suite", Value: 1},
+				{Key: "one_time", Value: 1},
+				{Key: "claimed_by_operation_id", Value: 1},
+				{Key: "uploaded_at", Value: 1},
+				{Key: "key_package_id", Value: 1},
+			},
+		},
+		// Serves the available-package count and the device-wide delete.
+		mongo.IndexModel{
+			Keys: bson.D{
+				{Key: "user_id", Value: 1},
+				{Key: "device_id", Value: 1},
+				{Key: "claimed_by_operation_id", Value: 1},
+				{Key: "expires_at", Value: 1},
+			},
+		},
+	); err != nil {
 		return nil, err
 	}
 	return m, nil
@@ -463,6 +535,54 @@ func docToLogin(r *loginRecordDoc) *LoginRecord {
 		Platform:          r.Platform,
 		Anomaly:           r.Anomaly,
 		AnomalyReason:     r.AnomalyReason,
+	}
+}
+
+func keyPackageToDoc(p *KeyPackage) keyPackageDoc {
+	return keyPackageDoc{
+		UserID:                p.UserID,
+		DeviceID:              p.DeviceID,
+		KeyPackageID:          p.KeyPackageID,
+		Protocol:              p.Protocol,
+		CipherSuite:           p.CipherSuite,
+		OneTime:               p.OneTime,
+		Material:              p.Material,
+		IssuedAt:              p.IssuedAt,
+		ExpiresAt:             p.ExpiresAt,
+		KeyVersion:            p.KeyVersion,
+		Signature:             p.Signature,
+		SignatureAlgorithm:    p.SignatureAlgorithm,
+		SignatureInputVersion: p.SignatureInputVersion,
+		TenantID:              p.TenantID,
+		UploadedAt:            p.UploadedAt,
+		ClaimedByOperationID:  p.ClaimedByOperationID,
+		ClaimedByUserID:       p.ClaimedByUserID,
+		ClaimedByDeviceID:     p.ClaimedByDeviceID,
+		ClaimedAt:             p.ClaimedAt,
+	}
+}
+
+func docToKeyPackage(d *keyPackageDoc) *KeyPackage {
+	return &KeyPackage{
+		UserID:                d.UserID,
+		DeviceID:              d.DeviceID,
+		KeyPackageID:          d.KeyPackageID,
+		Protocol:              d.Protocol,
+		CipherSuite:           d.CipherSuite,
+		OneTime:               d.OneTime,
+		Material:              d.Material,
+		IssuedAt:              d.IssuedAt,
+		ExpiresAt:             d.ExpiresAt,
+		KeyVersion:            d.KeyVersion,
+		Signature:             d.Signature,
+		SignatureAlgorithm:    d.SignatureAlgorithm,
+		SignatureInputVersion: d.SignatureInputVersion,
+		TenantID:              d.TenantID,
+		UploadedAt:            d.UploadedAt,
+		ClaimedByOperationID:  d.ClaimedByOperationID,
+		ClaimedByUserID:       d.ClaimedByUserID,
+		ClaimedByDeviceID:     d.ClaimedByDeviceID,
+		ClaimedAt:             d.ClaimedAt,
 	}
 }
 
@@ -950,6 +1070,123 @@ func (m *Mongo) LoginRecords(ctx context.Context, userID, deviceID string, since
 		out = append(out, docToLogin(doc))
 	}
 	return out, hasMore, nil
+}
+
+// InsertKeyPackage relies on the unique user_id/device_id/key_package_id
+// index so a re-uploaded or replayed package can never create a second copy.
+func (m *Mongo) InsertKeyPackage(ctx context.Context, p *KeyPackage) error {
+	if err := mongoutil.InsertOne(ctx, m.keyPackages, keyPackageToDoc(p)); err != nil {
+		if isDuplicateKeyError(err) {
+			return ErrDuplicate
+		}
+		return wrapStoreError("insert key package", err)
+	}
+	return nil
+}
+
+// ClaimKeyPackage claims one package with a single conditional find-and-update
+// so two concurrent claims can never take the same package. Idempotency is
+// enforced by the unique claim-identity index: a repeated operation either
+// finds its package up front or loses the index race and re-reads it.
+func (m *Mongo) ClaimKeyPackage(ctx context.Context, c KeyPackageClaim) (*KeyPackage, int, error) {
+	existing, err := m.findClaimedKeyPackageDoc(ctx, c)
+	if err != nil {
+		return nil, 0, err
+	}
+	if existing != nil {
+		count, countErr := m.CountAvailableKeyPackages(ctx, c.TargetUserID, c.TargetDeviceID, c.NowMs)
+		if countErr != nil {
+			return nil, 0, countErr
+		}
+		return docToKeyPackage(existing), count, nil
+	}
+
+	filter := bson.M{
+		"user_id":                 c.TargetUserID,
+		"device_id":               c.TargetDeviceID,
+		"protocol":                c.Protocol,
+		"cipher_suite":            c.CipherSuite,
+		"one_time":                c.OneTime,
+		"claimed_by_operation_id": "",
+		"expires_at":              bson.M{"$gt": c.NowMs},
+	}
+	update := bson.M{
+		"$set": bson.M{
+			"claimed_by_operation_id": c.OperationID,
+			"claimed_by_user_id":      c.RequesterUserID,
+			"claimed_by_device_id":    c.RequesterDeviceID,
+			"claimed_at":              c.NowMs,
+		},
+	}
+	opt := options.FindOneAndUpdate().
+		SetSort(bson.D{{Key: "uploaded_at", Value: 1}, {Key: "key_package_id", Value: 1}}).
+		SetReturnDocument(options.After)
+	doc, err := mongoutil.FindOneAndUpdate[*keyPackageDoc](ctx, m.keyPackages, filter, update, opt)
+	if err == nil {
+		count, countErr := m.CountAvailableKeyPackages(ctx, c.TargetUserID, c.TargetDeviceID, c.NowMs)
+		if countErr != nil {
+			return nil, 0, countErr
+		}
+		return docToKeyPackage(doc), count, nil
+	}
+	if isNotFoundError(err) {
+		return nil, 0, nil
+	}
+	if isDuplicateKeyError(err) {
+		// A concurrent retry of the same operation won the unique claim
+		// index. Return the package that operation claimed.
+		existing, findErr := m.findClaimedKeyPackageDoc(ctx, c)
+		if findErr != nil {
+			return nil, 0, findErr
+		}
+		if existing == nil {
+			return nil, 0, wrapStoreError("claim key package", err)
+		}
+		count, countErr := m.CountAvailableKeyPackages(ctx, c.TargetUserID, c.TargetDeviceID, c.NowMs)
+		if countErr != nil {
+			return nil, 0, countErr
+		}
+		return docToKeyPackage(existing), count, nil
+	}
+	return nil, 0, wrapStoreError("claim key package", err)
+}
+
+func (m *Mongo) findClaimedKeyPackageDoc(ctx context.Context, c KeyPackageClaim) (*keyPackageDoc, error) {
+	doc, err := mongoutil.FindOne[*keyPackageDoc](ctx, m.keyPackages, bson.M{
+		"claimed_by_user_id":      c.RequesterUserID,
+		"claimed_by_device_id":    c.RequesterDeviceID,
+		"claimed_by_operation_id": c.OperationID,
+	})
+	if err != nil {
+		if isNotFoundError(err) {
+			return nil, nil
+		}
+		return nil, wrapStoreError("find claimed key package", err)
+	}
+	return doc, nil
+}
+
+func (m *Mongo) CountAvailableKeyPackages(ctx context.Context, userID, deviceID string, nowMs int64) (int, error) {
+	count, err := mongoutil.Count(ctx, m.keyPackages, bson.M{
+		"user_id":                 userID,
+		"device_id":               deviceID,
+		"claimed_by_operation_id": "",
+		"expires_at":              bson.M{"$gt": nowMs},
+	})
+	if err != nil {
+		return 0, wrapStoreError("count available key packages", err)
+	}
+	return int(count), nil
+}
+
+func (m *Mongo) DeleteKeyPackages(ctx context.Context, userID, deviceID string) error {
+	if err := mongoutil.DeleteMany(ctx, m.keyPackages, bson.M{
+		"user_id":   userID,
+		"device_id": deviceID,
+	}); err != nil {
+		return wrapStoreError("delete key packages", err)
+	}
+	return nil
 }
 
 // Close is a no-op: the Mongo store borrows a database handle owned by the

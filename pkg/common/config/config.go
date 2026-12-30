@@ -352,6 +352,25 @@ type E2EE struct {
 	// TemporaryGuestAllowed allows a temporary guest session, which never
 	// restores history and never authorizes another device.
 	TemporaryGuestAllowed bool `yaml:"temporaryGuestAllowed"`
+
+	// Key package inventory (AGENTS.md section 36).
+	//
+	// A reached limit is refused, never resolved by silently dropping stored
+	// material. Zero means "use the built-in default", not "unlimited".
+	MaxKeyPackagesPerDevice int `yaml:"maxKeyPackagesPerDevice"`
+	MaxKeyPackagesPerUpload int `yaml:"maxKeyPackagesPerUpload"`
+	// MaxKeyPackageBytes caps the opaque material of one package.
+	MaxKeyPackageBytes int `yaml:"maxKeyPackageBytes"`
+	// MaxKeyPackageTTLMs caps how long a package may stay valid. Material that
+	// would outlive it is refused instead of being kept indefinitely.
+	MaxKeyPackageTTLMs int64 `yaml:"maxKeyPackageTTLMs"`
+	// KeyPackageLowWatermark is the level below which a device should
+	// replenish. It is reported in logs, never used to hand out material that
+	// is not there.
+	KeyPackageLowWatermark int `yaml:"keyPackageLowWatermark"`
+	// Per-device request rate. Zero means "use the built-in default".
+	KeyPackageUploadsPerMinute int `yaml:"keyPackageUploadsPerMinute"`
+	KeyPackageFetchesPerMinute int `yaml:"keyPackageFetchesPerMinute"`
 	// ChallengeTTLMs bounds the life of a single-use authorization challenge.
 	ChallengeTTLMs int64 `yaml:"challengeTTLMs"`
 }

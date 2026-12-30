@@ -54,10 +54,7 @@ const (
 // from stored state. An administrator is not an exception (AGENTS.md section
 // 11).
 //
-// The key package handlers are deliberately left to the generated
-// Unimplemented stub: they belong to T2.5, and an RPC that exists but cannot do
-// anything must answer UNIMPLEMENTED rather than a success that implies the
-// operation happened.
+// The key package handlers live in prekey.go (T2.5).
 type deviceServer struct {
 	pbdevice.UnimplementedDeviceServiceServer
 	config *Config
@@ -70,6 +67,12 @@ type deviceServer struct {
 	// secret or a TLS key.
 	dirKey   ed25519.PrivateKey
 	dirKeyID string
+
+	// uploadLimit and fetchLimit are process-local per-device rate limiters for
+	// the key package inventory. A multi-instance deployment needs a shared
+	// limiter; that gap is recorded rather than assumed away.
+	uploadLimit *keyPackageLimiter
+	fetchLimit  *keyPackageLimiter
 }
 
 func (s *deviceServer) nowMs() int64 {
@@ -649,6 +652,12 @@ func (s *deviceServer) RevokeDevice(ctx context.Context, req *pbdevice.RevokeDev
 			return nil, err
 		}
 		if err := s.store.DeleteTokenBindings(ctx, userID, target.DeviceID); err != nil {
+			return nil, err
+		}
+		// The key material of a revoked device leaves circulation with it: a
+		// peer must never be able to start a session with a credential that
+		// no longer belongs to a trusted device.
+		if err := s.store.DeleteKeyPackages(ctx, userID, target.DeviceID); err != nil {
 			return nil, err
 		}
 		if s.kick != nil && len(bindings) > 0 {

@@ -52,6 +52,14 @@ const (
 	DomainDirectoryEntry      = "device.directory-entry"
 	DomainTokenBinding        = "device.token-binding"
 	DomainDirectoryCheckpoint = "directory.checkpoint"
+	// DomainKeyPackage authenticates one uploaded key package: the material is
+	// opaque to the server, so the device signing key binds it to the device,
+	// the protocol, the suite and the expiry.
+	DomainKeyPackage = "device.key-package"
+	// DomainKeyPackageFetch authenticates a request to consume one key package
+	// of another device. An unauthorized device must never receive key
+	// material, so the requester signs as well.
+	DomainKeyPackageFetch = "device.key-package-fetch"
 )
 
 // Ed25519 key and signature lengths. A public key or signature of any other
@@ -247,6 +255,40 @@ func DirectoryCheckpointSigningInput(h Header, directoryVersion, sequence int64,
 		uint64(nonNegative(sequence)),
 		bytesOrEmpty(rootHash),
 		keyID,
+	})
+}
+
+// KeyPackageSigningInput is signed by the device that uploads the material.
+//
+// The server never interprets the package bytes; the signature binds them to
+// the device, the package identifier, the protocol, the cipher suite, the
+// one-time flag and the key version, so a package cannot be replayed as
+// another device's, another suite's or another purpose's material.
+func KeyPackageSigningInput(h Header, deviceID, keyPackageID, protocol, cipherSuite string, oneTime bool, keyPackage []byte, keyVersion int64) ([]byte, error) {
+	return encodeSigningInput(DomainKeyPackage, h, []any{
+		deviceID,
+		keyPackageID,
+		protocol,
+		cipherSuite,
+		oneTime,
+		bytesOrEmpty(keyPackage),
+		uint64(nonNegative(keyVersion)),
+	})
+}
+
+// KeyPackageFetchSigningInput is signed by the device that asks for material.
+//
+// The header user is the requester; the target account is bound in the tail,
+// so a fetch signed for one peer cannot be replayed against another.
+func KeyPackageFetchSigningInput(h Header, requesterDeviceID, targetUserID, targetDeviceID, protocol, cipherSuite string, oneTime bool, requesterKeyVersion int64) ([]byte, error) {
+	return encodeSigningInput(DomainKeyPackageFetch, h, []any{
+		requesterDeviceID,
+		targetUserID,
+		targetDeviceID,
+		protocol,
+		cipherSuite,
+		oneTime,
+		uint64(nonNegative(requesterKeyVersion)),
 	})
 }
 

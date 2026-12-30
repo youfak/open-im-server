@@ -251,6 +251,10 @@ func goldenInputs(t *testing.T) map[string][]byte {
 	add(DomainTokenBinding, b, err)
 	b, err = DirectoryCheckpointSigningInput(h, 7, 42, mustHexFixed(0x0a), "dir-key-1")
 	add(DomainDirectoryCheckpoint, b, err)
+	b, err = KeyPackageSigningInput(h, "device-1", "kp-1", "signal", "signal-v1", true, mustHexFixed(0x0b), 1)
+	add(DomainKeyPackage, b, err)
+	b, err = KeyPackageFetchSigningInput(h, "device-1", "user-2", "device-2", "signal", "signal-v1", true, 1)
+	add(DomainKeyPackageFetch, b, err)
 
 	return inputs
 }

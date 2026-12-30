@@ -37,6 +37,10 @@ type Memory struct {
 	entries    map[string]*DirectoryEntry
 	bindings   map[string]*TokenBinding
 	logins     map[string][]*LoginRecord
+	packages   map[string]*KeyPackage
+	// claims maps a claim identity to the package key it took, so a retried
+	// operation returns the same package instead of consuming a second one.
+	claims map[string]string
 
 	sequence int64
 }
@@ -51,6 +55,8 @@ func NewMemory() *Memory {
 		entries:    make(map[string]*DirectoryEntry),
 		bindings:   make(map[string]*TokenBinding),
 		logins:     make(map[string][]*LoginRecord),
+		packages:   make(map[string]*KeyPackage),
+		claims:     make(map[string]string),
 	}
 }
 
@@ -427,6 +433,119 @@ func (m *Memory) LoginRecords(ctx context.Context, userID, deviceID string, sinc
 		return out[:limit], true, nil
 	}
 	return out, false, nil
+}
+
+func keyPackageKey(userID, deviceID, keyPackageID string) string {
+	return userID + keySep + deviceID + keySep + keyPackageID
+}
+
+func claimKey(requesterUserID, requesterDeviceID, operationID string) string {
+	return requesterUserID + keySep + requesterDeviceID + keySep + operationID
+}
+
+func cloneKeyPackage(p *KeyPackage) *KeyPackage {
+	if p == nil {
+		return nil
+	}
+	c := *p
+	c.Material = append([]byte(nil), p.Material...)
+	c.Signature = append([]byte(nil), p.Signature...)
+	return &c
+}
+
+// available reports whether a package may still be handed out.
+func (p *KeyPackage) available(nowMs int64) bool {
+	return p.ClaimedByOperationID == "" && p.ExpiresAt > nowMs
+}
+
+func (m *Memory) InsertKeyPackage(ctx context.Context, p *KeyPackage) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	key := keyPackageKey(p.UserID, p.DeviceID, p.KeyPackageID)
+	if _, ok := m.packages[key]; ok {
+		// A re-upload must never create a second copy of the same material.
+		return ErrDuplicate
+	}
+	m.packages[key] = cloneKeyPackage(p)
+	return nil
+}
+
+func (m *Memory) ClaimKeyPackage(ctx context.Context, c KeyPackageClaim) (*KeyPackage, int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	identity := claimKey(c.RequesterUserID, c.RequesterDeviceID, c.OperationID)
+	if key, ok := m.claims[identity]; ok {
+		// A retry of the same operation returns what that operation already
+		// took. When the package was deleted meanwhile, it returns nothing:
+		// a retry must never be served with different material.
+		p, exists := m.packages[key]
+		if !exists {
+			return nil, m.countAvailableLocked(c.TargetUserID, c.TargetDeviceID, c.NowMs), nil
+		}
+		return cloneKeyPackage(p), m.countAvailableLocked(c.TargetUserID, c.TargetDeviceID, c.NowMs), nil
+	}
+
+	var candidate *KeyPackage
+	var candidateKey string
+	for key, p := range m.packages {
+		if p.UserID != c.TargetUserID || p.DeviceID != c.TargetDeviceID {
+			continue
+		}
+		if p.Protocol != c.Protocol || p.CipherSuite != c.CipherSuite || p.OneTime != c.OneTime {
+			continue
+		}
+		if !p.available(c.NowMs) {
+			continue
+		}
+		if candidate == nil ||
+			p.UploadedAt < candidate.UploadedAt ||
+			(p.UploadedAt == candidate.UploadedAt && p.KeyPackageID < candidate.KeyPackageID) {
+			candidate = p
+			candidateKey = key
+		}
+	}
+	if candidate == nil {
+		return nil, 0, nil
+	}
+
+	candidate.ClaimedByOperationID = c.OperationID
+	candidate.ClaimedByUserID = c.RequesterUserID
+	candidate.ClaimedByDeviceID = c.RequesterDeviceID
+	candidate.ClaimedAt = c.NowMs
+	m.claims[identity] = candidateKey
+
+	return cloneKeyPackage(candidate), m.countAvailableLocked(c.TargetUserID, c.TargetDeviceID, c.NowMs), nil
+}
+
+func (m *Memory) countAvailableLocked(userID, deviceID string, nowMs int64) int {
+	n := 0
+	for _, p := range m.packages {
+		if p.UserID == userID && p.DeviceID == deviceID && p.available(nowMs) {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *Memory) CountAvailableKeyPackages(ctx context.Context, userID, deviceID string, nowMs int64) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.countAvailableLocked(userID, deviceID, nowMs), nil
+}
+
+func (m *Memory) DeleteKeyPackages(ctx context.Context, userID, deviceID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for key, p := range m.packages {
+		if p.UserID == userID && p.DeviceID == deviceID {
+			delete(m.packages, key)
+		}
+	}
+	return nil
 }
 
 func (m *Memory) Close(ctx context.Context) error { return nil }

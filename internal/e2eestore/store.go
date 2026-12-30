@@ -194,6 +194,57 @@ type DirectoryEntry struct {
 	TenantID              string
 }
 
+// KeyPackage is one uploaded piece of public key material of a device
+// (AGENTS.md section 36).
+//
+// The server never interprets Material: it is produced and consumed by the
+// protocol library. What the server stores is the envelope, the device
+// signature over it and the claim state.
+type KeyPackage struct {
+	UserID       string
+	DeviceID     string
+	KeyPackageID string
+
+	Protocol    string
+	CipherSuite string
+	// OneTime separates single-use material from rotatable signed material.
+	OneTime bool
+
+	// Material is opaque to the server.
+	Material []byte
+
+	IssuedAt  int64
+	ExpiresAt int64
+
+	KeyVersion            int64
+	Signature             []byte
+	SignatureAlgorithm    int32
+	SignatureInputVersion string
+	TenantID              string
+
+	UploadedAt int64
+
+	// ClaimedByOperationID is empty while the package is available. A claimed
+	// package never returns to the pool, even when the response was lost.
+	ClaimedByOperationID string
+	ClaimedByUserID      string
+	ClaimedByDeviceID    string
+	ClaimedAt            int64
+}
+
+// KeyPackageClaim identifies one attempt to consume a package.
+type KeyPackageClaim struct {
+	TargetUserID      string
+	TargetDeviceID    string
+	RequesterUserID   string
+	RequesterDeviceID string
+	OperationID       string
+	Protocol          string
+	CipherSuite       string
+	OneTime           bool
+	NowMs             int64
+}
+
 // TokenBinding records which device a token was issued to.
 //
 // The JWT issued by the auth domain carries no device claim, so the binding is
@@ -332,6 +383,38 @@ type Store interface {
 	// LoginRecords returns the login records of one device at or after since,
 	// newest first. hasMore reports whether more records exist.
 	LoginRecords(ctx context.Context, userID, deviceID string, since int64, limit int) ([]*LoginRecord, bool, error)
+
+	// InsertKeyPackage stores one uploaded package.
+	//
+	// It must return ErrDuplicate when a package with the same
+	// (user, device, keyPackageID) already exists, so a re-uploaded or
+	// replayed package can never create a second copy of the same material.
+	InsertKeyPackage(ctx context.Context, p *KeyPackage) error
+
+	// ClaimKeyPackage atomically claims one available package.
+	//
+	// The rules are not advisory:
+	//
+	//   - A repeated claim with the same (requester user, requester device,
+	//     operation ID) returns the package that claim already took, so a lost
+	//     response can be retried safely. It must never pick a second package.
+	//   - Two different claims must never receive the same package.
+	//   - An expired package must never be handed out.
+	//   - A claimed package must never return to the pool, whether or not the
+	//     caller received the response.
+	//
+	// When nothing is available it returns (nil, 0, nil): exhaustion is a
+	// recoverable state the caller reports to the client, not an error and
+	// never a reason to fall back to plaintext.
+	ClaimKeyPackage(ctx context.Context, c KeyPackageClaim) (*KeyPackage, int, error)
+
+	// CountAvailableKeyPackages returns how many packages of one device are
+	// still usable at nowMs: unclaimed and not expired.
+	CountAvailableKeyPackages(ctx context.Context, userID, deviceID string, nowMs int64) (int, error)
+
+	// DeleteKeyPackages removes every package of one device, claimed or not.
+	// A revocation must take the inventory of that device out of circulation.
+	DeleteKeyPackages(ctx context.Context, userID, deviceID string) error
 
 	// Close releases the resources of the store.
 	Close(ctx context.Context) error

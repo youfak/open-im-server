@@ -106,9 +106,10 @@ type capabilityServer struct {
 //
 // DeviceService is registered only when the deployment offers E2EE. A
 // deployment that does not offer it must not expose device RPCs that would
-// create trust records it cannot honour. Its key package handlers stay on the
-// generated stub until T2.5: they must answer UNIMPLEMENTED rather than a
-// success that implies the operation happened.
+// create trust records it cannot honour. Its key package inventory (T2.5) is
+// part of the same service: an RPC that exists but cannot do anything must
+// answer UNIMPLEMENTED rather than a success that implies the operation
+// happened.
 func Start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegistry, server grpc.ServiceRegistrar) error {
 	// A deployment that offers end-to-end encryption must state the lowest
 	// client version it still accepts. Without it, any client build would be

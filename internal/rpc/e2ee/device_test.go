@@ -111,6 +111,7 @@ func newTestEnv(t *testing.T) *testEnv {
 				ChallengeTTLMs:        60000,
 				IdleExpiryMs:          0,
 				TemporaryGuestAllowed: false,
+				SupportedCipherSuites: []string{testSuite},
 			},
 			Share:       config.Share{TenantID: "tenant-1"},
 			Store:       store,
@@ -787,15 +788,5 @@ func TestDirectoryEntriesAreReadableByAnotherAccount(t *testing.T) {
 	// Device records, unlike the public directory, stay inside their account.
 	if _, err := env.server.ListDevices(ctxFor("user-2"), &pbdevice.ListDevicesReq{UserID: "user-1"}); err == nil {
 		t.Fatal("device records of another account must not be readable")
-	}
-}
-
-func TestKeyPackageHandlersAreNotImplemented(t *testing.T) {
-	env := newTestEnv(t)
-	if _, err := env.server.UploadKeyPackages(ctxFor("user-1"), &pbdevice.UploadKeyPackagesReq{DeviceID: "device-1"}); err == nil {
-		t.Fatal("key package upload belongs to T2.5 and must not report success")
-	}
-	if _, err := env.server.FetchKeyPackage(ctxFor("user-1"), &pbdevice.FetchKeyPackageReq{UserID: "user-1", DeviceID: "device-1"}); err == nil {
-		t.Fatal("key package fetch belongs to T2.5 and must not report success")
 	}
 }
