@@ -61,6 +61,12 @@ const (
 	AuthzNotSender
 	AuthzNotGroupManager
 	AuthzUnknownRole
+	// AuthzClearPermissionNotGranted means the caller holds a manager role
+	// but was not granted the independent permission the operation requires.
+	AuthzClearPermissionNotGranted
+	// AuthzClearNotSupported means the operation is not defined for the
+	// conversation kind, so it is refused instead of guessed.
+	AuthzClearNotSupported
 )
 
 // AuthzDecision is the result of an authorization check.

@@ -58,6 +58,14 @@ func (m *msgServer) UserClearAllMsg(ctx context.Context, req *msg.UserClearAllMs
 	if err := authverify.CheckAccess(ctx, req.UserID); err != nil {
 		return nil, err
 	}
+	// An account level clear may only remove the caller's own history in
+	// their own conversations. Clearing for everybody from one account level
+	// call would remove other users' history without any per conversation
+	// authorization, so it is refused instead of silently downgraded
+	// (maintainer decision 2026-12-31, ADR 0021).
+	if req.DeleteSyncOpt != nil && req.DeleteSyncOpt.IsSyncOther {
+		return nil, servererrs.ErrNoPermission.WrapMsg("an account level clear cannot delete for everyone")
+	}
 	conversationIDs, err := m.ConversationLocalCache.GetConversationIDs(ctx, req.UserID)
 	if err != nil {
 		return nil, err
@@ -129,6 +137,26 @@ func (m *msgServer) authorizeDelete(ctx context.Context, conv *conversation.Conv
 	log.ZDebug(ctx, "DeleteMsgs refused", "conversationID", conv.ConversationID, "scope", scope,
 		"reason", decision.Reason, "seq", decision.DeniedSeq)
 	return servererrs.ErrNoPermission.WrapMsg("deletion is not allowed")
+}
+
+// authorizeClear refuses a history clear the caller is not allowed to make.
+//
+// The group role is resolved by the server. The independent
+// canClearGroupHistory permission is not implemented yet (ADR 0021, T5.11),
+// so it is passed as false, which refuses every group administrator.
+func (m *msgServer) authorizeClear(ctx context.Context, conv *conversation.Conversation, userID string, scope lifecycle.Scope) error {
+	kind := conversationKind(conv.ConversationType)
+	role := lifecycle.GroupRoleUnknown
+	if kind == lifecycle.ConversationGroup {
+		role = m.groupRole(ctx, conv.GroupID, userID)
+	}
+	decision := lifecycle.AuthorizeClear(scope, userID, kind, role, false)
+	if decision.Allowed {
+		return nil
+	}
+	log.ZDebug(ctx, "ClearConversationsMsg refused", "conversationID", conv.ConversationID, "scope", scope,
+		"reason", decision.Reason)
+	return servererrs.ErrNoPermission.WrapMsg("clearing the conversation history is not allowed")
 }
 
 // deleteTargets resolves who sent each requested sequence. A sequence that
@@ -243,11 +271,24 @@ func (m *msgServer) clearConversation(ctx context.Context, conversationIDs []str
 		existConversationIDs = append(existConversationIDs, conversation.ConversationID)
 	}
 	log.ZDebug(ctx, "ClearConversationsMsg", "existConversationIDs", existConversationIDs)
+	// The permission must be settled before anything is written: clearing a
+	// history hides a whole range, so an unauthorized clear is worse than an
+	// unauthorized single deletion. The batch is refused as a whole, because
+	// a partially cleared batch cannot be undone by the caller.
+	isSyncSelf, isSyncOther := m.validateDeleteSyncOpt(deleteSyncOpt)
+	scope := lifecycle.ScopeForMe
+	if isSyncOther {
+		scope = lifecycle.ScopeForEveryone
+	}
+	for _, conv := range conversations {
+		if err := m.authorizeClear(ctx, conv, userID, scope); err != nil {
+			return err
+		}
+	}
 	maxSeqs, err := m.MsgDatabase.GetMaxSeqs(ctx, existConversationIDs)
 	if err != nil {
 		return err
 	}
-	isSyncSelf, isSyncOther := m.validateDeleteSyncOpt(deleteSyncOpt)
 	if !isSyncOther {
 		setSeqs := m.getMinSeqs(maxSeqs)
 		if err := m.MsgDatabase.SetUserConversationsMinSeqs(ctx, userID, setSeqs); err != nil {
