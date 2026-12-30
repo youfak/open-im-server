@@ -468,6 +468,17 @@ type Attachment struct {
 	// anything about the attachment itself.
 	ObjectKeyPrefix string `yaml:"objectKeyPrefix"`
 
+	// Minio is the object-storage endpoint and credential the UPLOAD and the
+	// DOWNLOAD path use.
+	//
+	// It reuses the deployment's existing MinIO configuration shape and
+	// adapter, but it is a SEPARATE credential set: the legacy plaintext
+	// upload path must not share one identity with the encrypted attachment
+	// path, and the garbage collector keeps its own credential set in
+	// cronTask.attachmentGC.providers, because a collector needs to delete
+	// while an uploader must not be able to.
+	Minio Minio `yaml:"minio"`
+
 	// DefaultStorageTTL is the SERVER STORAGE lifetime a request gets when it
 	// asks for the deployment default.
 	DefaultStorageTTL time.Duration `yaml:"defaultStorageTTL"`
@@ -481,6 +492,11 @@ type Attachment struct {
 	// DownloadCredentialTTL is how long a download credential stays valid. It
 	// must stay short: a signed URL cannot be withdrawn before it expires.
 	DownloadCredentialTTL time.Duration `yaml:"downloadCredentialTTL"`
+
+	// CallTimeout bounds one attachment RPC. An object storage call can
+	// hang, and without a bound an attachment request would hold a goroutine
+	// for as long as the provider stalls. Zero uses the reviewed default.
+	CallTimeout time.Duration `yaml:"callTimeout"`
 
 	// MaxCiphertextLength bounds one object.
 	MaxCiphertextLength int64 `yaml:"maxCiphertextLength"`

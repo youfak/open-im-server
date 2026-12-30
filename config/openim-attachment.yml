@@ -1,0 +1,91 @@
+# Attachment RPC domain.
+#
+# It is mounted into openim-rpc-e2ee (ADR 0010): it adds NO deployment unit of
+# its own, and a failure to assemble it must never stop the key service from
+# coming up.
+#
+# It is deliberately NOT the legacy `third` upload path: an E2EE attachment
+# carries no file name, no content type and no plaintext hash, it is never
+# deduplicated on a hash, and it is never served from a long-lived signed URL.
+
+rpc:
+  registerIP:
+  listenIP: 0.0.0.0
+  autoSetPorts: true
+  ports:
+
+prometheus:
+  enable: true
+  ports:
+
+ratelimiter:
+  enable: false
+  window: 20s
+  bucket: 500
+  cpuThreshold: 850
+
+circuitBreaker:
+  enable: false
+  window: 5s
+  bucket: 100
+  success: 0.6
+  request: 500
+
+# Does this deployment offer end-to-end encrypted attachments at all.
+#
+# It is OFF by default. A deployment that does not offer them registers
+# nothing, and a caller then receives UNIMPLEMENTED instead of a success that
+# would imply the operation happened.
+#
+# Turning it on requires the object storage below: an enabled deployment
+# without it does not register the domain and keeps serving the key service.
+enabled: false
+
+# Prepended to every object key. It must not encode anything about the
+# attachment itself.
+objectKeyPrefix: "e2ee/"
+
+# Object storage of the UPLOAD and the DOWNLOAD path.
+#
+# It reuses the deployment's MinIO configuration shape and adapter, but it must
+# be a SEPARATE credential set: the legacy plaintext upload path must not share
+# one identity with the encrypted attachment path, and the garbage collector
+# keeps a third credential set in openim-crontask.yml, because a collector needs
+# to delete while an uploader must not be able to.
+#
+# An empty bucket or credential leaves the domain unmounted.
+minio:
+  bucket: ""
+  accessKeyID: ""
+  secretAccessKey: ""
+  sessionToken: ""
+  internalAddress: ""
+  externalAddress: ""
+  publicRead: false
+
+# SERVER STORAGE lifetime a request gets when it asks for the deployment
+# default, and the deployment maximum. A sender may shorten the lifetime, never
+# extend it beyond the maximum.
+defaultStorageTTL: 168h
+maxStorageTTL: 720h
+
+# How long an unfinished upload session stays usable.
+uploadSessionTTL: 1h
+
+# Reclaims an uploaded object that no message ever referenced.
+unreferencedTTL: 24h
+
+# How long a download credential stays valid. It must stay short: a signed URL
+# cannot be withdrawn before it expires.
+downloadCredentialTTL: 5m
+
+# Bounds one attachment RPC. An object storage call can hang, and without a
+# bound an attachment request would hold a goroutine for as long as the provider
+# stalls. Zero uses the reviewed default.
+callTimeout: 30s
+
+# Bounds one object.
+maxCiphertextLength: 1073741824
+
+# Bounds the number of transfer parts of one upload.
+maxParts: 10000

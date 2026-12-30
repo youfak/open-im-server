@@ -17,31 +17,42 @@ package cmd
 import (
 	"context"
 
+	"github.com/openimsdk/open-im-server/v3/internal/rpc/attachment"
 	"github.com/openimsdk/open-im-server/v3/internal/rpc/e2ee"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/startrpc"
+	"github.com/openimsdk/open-im-server/v3/pkg/common/storage/cache/redis"
+	"github.com/openimsdk/open-im-server/v3/pkg/dbbuild"
 	"github.com/openimsdk/open-im-server/v3/version"
+	"github.com/openimsdk/tools/discovery"
+	"github.com/openimsdk/tools/errs"
+	"github.com/openimsdk/tools/log"
+	"github.com/openimsdk/tools/s3/minio"
 	"github.com/openimsdk/tools/system/program"
 	"github.com/spf13/cobra"
+	"google.golang.org/grpc"
 )
 
 type E2EERpcCmd struct {
 	*RootCmd
-	ctx        context.Context
-	configMap  map[string]any
-	e2eeConfig *e2ee.Config
+	ctx              context.Context
+	configMap        map[string]any
+	e2eeConfig       *e2ee.Config
+	attachmentConfig *attachment.Config
 }
 
 func NewE2EERpcCmd() *E2EERpcCmd {
 	var e2eeConfig e2ee.Config
-	ret := &E2EERpcCmd{e2eeConfig: &e2eeConfig}
+	var attachmentConfig attachment.Config
+	ret := &E2EERpcCmd{e2eeConfig: &e2eeConfig, attachmentConfig: &attachmentConfig}
 	ret.configMap = map[string]any{
-		config.OpenIMRPCE2EECfgFileName: &e2eeConfig.RpcConfig,
-		config.ShareFileName:            &e2eeConfig.Share,
-		config.LocalCacheConfigFileName: &e2eeConfig.LocalCacheConfig,
-		config.DiscoveryConfigFilename:  &e2eeConfig.Discovery,
-		config.MongodbConfigFileName:    &e2eeConfig.MongoConfig,
-		config.RedisConfigFileName:      &e2eeConfig.RedisConfig,
+		config.OpenIMRPCE2EECfgFileName:       &e2eeConfig.RpcConfig,
+		config.OpenIMRPCAttachmentCfgFileName: &attachmentConfig.RpcConfig,
+		config.ShareFileName:                  &e2eeConfig.Share,
+		config.LocalCacheConfigFileName:       &e2eeConfig.LocalCacheConfig,
+		config.DiscoveryConfigFilename:        &e2eeConfig.Discovery,
+		config.MongodbConfigFileName:          &e2eeConfig.MongoConfig,
+		config.RedisConfigFileName:            &e2eeConfig.RedisConfig,
 	}
 	ret.RootCmd = NewRootCmd(program.GetProcessName(), WithConfigMap(ret.configMap))
 	ret.ctx = context.WithValue(context.Background(), "version", version.Version)
@@ -62,11 +73,66 @@ func (e *E2EERpcCmd) runE() error {
 		e.Index(), e.e2eeConfig.Discovery.RpcService.E2EE, nil, e.e2eeConfig,
 		[]string{
 			e.e2eeConfig.RpcConfig.GetConfigFileName(),
+			e.attachmentConfig.RpcConfig.GetConfigFileName(),
 			e.e2eeConfig.Share.GetConfigFileName(),
 			e.e2eeConfig.Discovery.GetConfigFileName(),
 		},
 		[]string{
 			e.e2eeConfig.Discovery.RpcService.MessageGateway,
 		},
-		e2ee.Start)
+		e.start)
+}
+
+// start registers the key domain first and the attachment domain second.
+//
+// The attachment domain must never be able to stop the key domain from coming
+// up (ADR 0010): a key service that refused to start because an object storage
+// credential is wrong would take every end-to-end encrypted conversation down
+// with it. Mount therefore never returns an error, and an attachment domain
+// that cannot be assembled registers nothing, so a caller receives UNIMPLEMENTED
+// instead of a success that would imply the operation happened.
+func (e *E2EERpcCmd) start(ctx context.Context, cfg *e2ee.Config, client discovery.SvcDiscoveryRegistry, server grpc.ServiceRegistrar) error {
+	if err := e2ee.Start(ctx, cfg, client, server); err != nil {
+		return err
+	}
+	att := e.attachmentConfig
+	att.Discovery = cfg.Discovery
+	att.Share = cfg.Share
+	att.MongoConfig = cfg.MongoConfig
+	att.RedisConfig = cfg.RedisConfig
+	if att.RpcConfig.Enabled {
+		storage, err := attachmentObjectStorage(ctx, att)
+		if err != nil {
+			log.ZError(ctx, "attachment object storage is unavailable; the attachment domain is not mounted", err)
+		} else {
+			att.Storage = storage
+		}
+	}
+	attachment.Mount(ctx, att, client, server)
+	return nil
+}
+
+// attachmentObjectStorage builds the upload and download object storage from
+// the attachment domain's OWN credential set.
+//
+// It reuses the deployment's existing MinIO configuration shape and adapter,
+// but it never falls back to the legacy plaintext upload credential: the two
+// paths must not share one identity, and the garbage collector keeps a third
+// credential set of its own because a collector needs to delete while an
+// uploader must not be able to.
+func attachmentObjectStorage(ctx context.Context, cfg *attachment.Config) (attachment.ObjectStorage, error) {
+	m := cfg.RpcConfig.Minio
+	if m.Bucket == "" || m.InternalAddress == "" || m.AccessKeyID == "" || m.SecretAccessKey == "" {
+		return nil, errs.New("attachment: minio bucket, internalAddress, accessKeyID and secretAccessKey are required").Wrap()
+	}
+	dbb := dbbuild.NewBuilder(&cfg.MongoConfig, &cfg.RedisConfig)
+	rdb, err := dbb.Redis(ctx)
+	if err != nil {
+		return nil, err
+	}
+	impl, err := minio.NewMinio(ctx, redis.NewMinioCache(rdb), *m.Build())
+	if err != nil {
+		return nil, err
+	}
+	return attachment.NewS3Storage(impl), nil
 }

@@ -179,6 +179,16 @@ func (s *attachmentServer) ready() error {
 // misconfigured one must fail at startup instead of coming up and quietly
 // accepting uploads it cannot store or expire.
 func Start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegistry, server grpc.ServiceRegistrar) error {
+	return start(ctx, cfg, client, server, false, true)
+}
+
+// start assembles the domain and registers it.
+//
+// `isolated` registers the panic and timeout guarded wrapper instead of the raw
+// server, and `withHealth` registers the standard gRPC health service. A
+// process that already serves another domain passes false for the latter: a
+// second health service on the same gRPC server is a duplicate registration.
+func start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegistry, server grpc.ServiceRegistrar, isolated, withHealth bool) error {
 	now := cfg.Now
 	if now == nil {
 		now = func() int64 { return time.Now().UnixMilli() }
@@ -223,13 +233,19 @@ func Start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegist
 		srv.storage = cfg.Storage
 		srv.manager = manager
 	}
-	pbattachment.RegisterAttachmentServiceServer(server, srv)
+	var impl pbattachment.AttachmentServiceServer = srv
+	if isolated {
+		impl = newIsolatedServer(srv, cfg.RpcConfig.CallTimeout)
+	}
+	pbattachment.RegisterAttachmentServiceServer(server, impl)
 
-	healthServer := health.NewServer()
-	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
-	healthpb.RegisterHealthServer(server, healthServer)
+	if withHealth {
+		healthServer := health.NewServer()
+		healthServer.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+		healthpb.RegisterHealthServer(server, healthServer)
+	}
 
-	log.ZInfo(ctx, "attachment rpc registered", "enabled", cfg.RpcConfig.Enabled)
+	log.ZInfo(ctx, "attachment rpc registered", "enabled", cfg.RpcConfig.Enabled, "isolated", isolated)
 	return nil
 }
 
