@@ -37,6 +37,7 @@ type fakeProvider struct {
 	versions map[string][]objstore.ObjectVersion
 	uploads  []objstore.MultipartUpload
 	locked   map[string]bool
+	objects  map[string]int64
 
 	deletedObjects  []string
 	deletedVersions []string
@@ -48,6 +49,7 @@ type fakeProvider struct {
 	verifyErr        error
 	listVersionsErr  error
 	listUploadsErr   error
+	listObjectsErr   error
 	lockErr          error
 }
 
@@ -207,6 +209,19 @@ func (f *fakeProvider) ListMultipartUploads(ctx context.Context, prefix string) 
 func (f *fakeProvider) ListObjects(ctx context.Context, prefix string, visit func(objstore.ObjectSummary) error) error {
 	if !f.caps[objstore.CapabilityListObjects] {
 		return capUnsupported(objstore.CapabilityListObjects)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listObjectsErr != nil {
+		return f.listObjectsErr
+	}
+	for key, size := range f.objects {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		if err := visit(objstore.ObjectSummary{Key: key, Size: size}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
