@@ -476,6 +476,54 @@ func (m *Manager) FailTask(ctx context.Context, taskID string, cause error) erro
 	return nil
 }
 
+// AbandonTask records an attempt that could not even be started.
+//
+// The collector needs it: when a task cannot be begun (the object cannot be
+// moved into DELETING, the store is unreachable), the attempt must still be
+// counted and the task must still back off. Otherwise a task that can never
+// start would stay due forever and be retried on every pass.
+//
+// It never changes the object state, so a download stays exactly as refused as
+// it already was.
+func (m *Manager) AbandonTask(ctx context.Context, taskID string, cause error) error {
+	task, err := m.getTask(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if task.State == e2eestore.AttachmentDeleteStateDone {
+		return nil
+	}
+	now := m.now()
+	task.State = e2eestore.AttachmentDeleteStateFailed
+	task.Attempts++
+	task.LastError = boundedError(cause)
+	task.NextRunAt = now + m.backoff.NextDelayMs(task.Attempts)
+	task.DeadLetter = m.backoff.Exhausted(task.Attempts)
+	task.UpdatedAt = now
+	return m.store.UpdateDeleteTask(ctx, task)
+}
+
+// DeadLetterTask parks a task that can never run, without touching the object.
+//
+// The collector needs it for a task whose object record is gone: the record is
+// what names the object key, so nothing may be deleted, and no retry can ever
+// succeed. Only an explicit replay revives it.
+func (m *Manager) DeadLetterTask(ctx context.Context, taskID string, cause error) error {
+	task, err := m.getTask(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if task.State == e2eestore.AttachmentDeleteStateDone {
+		return nil
+	}
+	now := m.now()
+	task.State = e2eestore.AttachmentDeleteStateFailed
+	task.LastError = boundedError(cause)
+	task.DeadLetter = true
+	task.UpdatedAt = now
+	return m.store.UpdateDeleteTask(ctx, task)
+}
+
 // BlockTask records that a deletion was stopped by a retention policy or by an
 // object lock.
 //
