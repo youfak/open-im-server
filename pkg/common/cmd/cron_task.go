@@ -41,6 +41,7 @@ func NewCronTaskCmd() *CronTaskCmd {
 		config.ShareFileName:             &cronTaskConfig.Share,
 		config.DiscoveryConfigFilename:   &cronTaskConfig.Discovery,
 		config.RedisConfigFileName:       &cronTaskConfig.RedisConfig,
+		config.MongodbConfigFileName:     &cronTaskConfig.MongoConfig,
 	}
 	ret.RootCmd = NewRootCmd(program.GetProcessName(), WithConfigMap(ret.configMap))
 	ret.ctx = context.WithValue(context.Background(), "version", version.Version)

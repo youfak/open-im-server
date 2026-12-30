@@ -175,6 +175,56 @@ type CronTask struct {
 	RetainChatRecords int      `yaml:"retainChatRecords"`
 	FileExpireTime    int      `yaml:"fileExpireTime"`
 	DeleteObjectType  []string `yaml:"deleteObjectType"`
+	// AttachmentGC configures the attachment garbage collector. It is off
+	// unless Enable is true: a physical deletion is irreversible, so a
+	// deployment has to opt in explicitly.
+	AttachmentGC AttachmentGC `yaml:"attachmentGC"`
+}
+
+// AttachmentGC configures the Attachment GC Worker.
+//
+// The collector only ever reclaims objects that have a record in the
+// attachment store, and it only records a deletion after the provider proved
+// that no version remains. A deployment that cannot prove that must not run it.
+type AttachmentGC struct {
+	// Enable registers the collector. False registers nothing and deletes
+	// nothing.
+	Enable bool `yaml:"enable"`
+	// SweepInterval is how often the worker runs the persisted delete tasks
+	// that are due. It is one ticker for the whole worker: no attachment ever
+	// gets a timer of its own.
+	SweepInterval time.Duration `yaml:"sweepInterval"`
+	// ScanCron is an optional cron specification for the periodic sweeps.
+	// An empty value registers no sweep.
+	ScanCron string `yaml:"scanCron"`
+	// TaskBatch bounds one pass over the due delete tasks.
+	TaskBatch int `yaml:"taskBatch"`
+	// ScanLimit bounds one sweep.
+	ScanLimit int `yaml:"scanLimit"`
+	// OrphanIdleMs is how long an uploaded object must be idle before the
+	// orphan sweep considers it. Zero uses the reviewed default.
+	OrphanIdleMs int64 `yaml:"orphanIdleMs"`
+	// UploadPrefix is the object-key prefix under which unfinished multipart
+	// uploads are enumerated. An empty value skips that sweep: enumerating a
+	// whole bucket is not something a deployment should get by accident.
+	UploadPrefix string `yaml:"uploadPrefix"`
+	// Providers lists the object-storage providers the collector may reclaim
+	// from, keyed by the provider name recorded on the object. A historical
+	// object is looked up by that recorded name and never by a current
+	// default, so switching the storage backend does not strand old objects.
+	Providers []AttachmentGCProvider `yaml:"providers"`
+}
+
+// AttachmentGCProvider is one S3-compatible endpoint and the single bucket the
+// collector is bound to.
+type AttachmentGCProvider struct {
+	Engine          string `yaml:"engine"`
+	Bucket          string `yaml:"bucket"`
+	Endpoint        string `yaml:"endpoint"`
+	AccessKeyID     string `yaml:"accessKeyID"`
+	SecretAccessKey string `yaml:"secretAccessKey"`
+	SessionToken    string `yaml:"sessionToken"`
+	Region          string `yaml:"region"`
 }
 
 type OfflinePushConfig struct {

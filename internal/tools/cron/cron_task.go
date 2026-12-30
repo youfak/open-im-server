@@ -25,30 +25,48 @@ type Config struct {
 	Share       config.Share
 	Discovery   config.Discovery
 	RedisConfig config.Redis
+	// MongoConfig is only needed by the attachment collector, which reads the
+	// persisted delete tasks and the authoritative references.
+	MongoConfig config.Mongo
 }
 
 func Start(ctx context.Context, conf *Config, client discovery.SvcDiscoveryRegistry, service grpc.ServiceRegistrar) error {
 	log.CInfo(ctx, "CRON-TASK server is initializing", "runTimeEnv", runtimeenv.RuntimeEnvironment(), "chatRecordsClearTime", conf.CronTask.CronExecuteTime, "msgDestructTime", conf.CronTask.RetainChatRecords)
-	if conf.CronTask.RetainChatRecords < 1 {
-		log.ZInfo(ctx, "disable cron")
+	// The chat-record tasks and the attachment collector are independent. The
+	// collector must not be silently disabled by an unrelated retention
+	// setting, and a deployment that turned both off must not open connections
+	// it will never use.
+	chatRecords := conf.CronTask.RetainChatRecords >= 1
+	attachmentGC := conf.CronTask.AttachmentGC.Enable
+	if !chatRecords && !attachmentGC {
+		log.ZInfo(ctx, "disable cron", "retainChatRecords", conf.CronTask.RetainChatRecords, "attachmentGC", false)
 		<-ctx.Done()
 		return nil
 	}
 	ctx = mcontext.SetOpUserID(ctx, conf.Share.IMAdminUser.UserIDs[0])
 
-	msgConn, err := client.GetConn(ctx, conf.Discovery.RpcService.Msg)
-	if err != nil {
-		return err
-	}
-
-	thirdConn, err := client.GetConn(ctx, conf.Discovery.RpcService.Third)
-	if err != nil {
-		return err
-	}
-
-	conversationConn, err := client.GetConn(ctx, conf.Discovery.RpcService.Conversation)
-	if err != nil {
-		return err
+	var (
+		err                error
+		msgClient          msg.MsgClient
+		conversationClient pbconversation.ConversationClient
+		thirdClient        third.ThirdClient
+	)
+	if chatRecords {
+		msgConn, err := client.GetConn(ctx, conf.Discovery.RpcService.Msg)
+		if err != nil {
+			return err
+		}
+		thirdConn, err := client.GetConn(ctx, conf.Discovery.RpcService.Third)
+		if err != nil {
+			return err
+		}
+		conversationConn, err := client.GetConn(ctx, conf.Discovery.RpcService.Conversation)
+		if err != nil {
+			return err
+		}
+		msgClient = msg.NewMsgClient(msgConn)
+		conversationClient = pbconversation.NewConversationClient(conversationConn)
+		thirdClient = third.NewThirdClient(thirdConn)
 	}
 
 	var locker Locker
@@ -76,20 +94,25 @@ func Start(ctx context.Context, conf *Config, client discovery.SvcDiscoveryRegis
 		ctx:                ctx,
 		config:             conf,
 		cron:               cron.New(),
-		msgClient:          msg.NewMsgClient(msgConn),
-		conversationClient: pbconversation.NewConversationClient(conversationConn),
-		thirdClient:        third.NewThirdClient(thirdConn),
+		msgClient:          msgClient,
+		conversationClient: conversationClient,
+		thirdClient:        thirdClient,
 		locker:             locker,
 	}
 
-	if err := srv.registerClearS3(); err != nil {
+	if err := srv.registerAttachmentGC(ctx, defaultAttachmentGCAssembler(conf)); err != nil {
 		return err
 	}
-	if err := srv.registerDeleteMsg(); err != nil {
-		return err
-	}
-	if err := srv.registerClearUserMsg(); err != nil {
-		return err
+	if chatRecords {
+		if err := srv.registerClearS3(); err != nil {
+			return err
+		}
+		if err := srv.registerDeleteMsg(); err != nil {
+			return err
+		}
+		if err := srv.registerClearUserMsg(); err != nil {
+			return err
+		}
 	}
 	log.ZDebug(ctx, "start cron task", "CronExecuteTime", conf.CronTask.CronExecuteTime)
 	srv.cron.Start()
