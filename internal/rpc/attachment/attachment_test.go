@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -1043,5 +1044,45 @@ func TestTheLifecycleEventStreamIsNotServedUnfiltered(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "refusing to serve an unfiltered stream") {
 		t.Fatalf("expected the explicit refusal, got %q", err.Error())
+	}
+}
+
+// TestTheAttachmentProtocolCarriesNoPlaintextSensitiveField locks the rule that
+// an E2EE attachment request and descriptor must never carry a property of the
+// attachment itself. The real name, the real type and the media properties stay
+// inside the encrypted body, so a future protocol change that adds one of these
+// fields must fail here instead of silently leaking it to the server, to the
+// object storage or to a log.
+func TestTheAttachmentProtocolCarriesNoPlaintextSensitiveField(t *testing.T) {
+	forbidden := []string{
+		"filename", "name", "mime", "contenttype", "hash", "plaintext",
+		"extension", "width", "height", "duration", "exif",
+		"thumbnail", "cover", "waveform",
+	}
+	messages := []any{
+		&pbattachment.InitiateE2EEUploadReq{},
+		&pbattachment.SignE2EEUploadPartsReq{},
+		&pbattachment.CompleteE2EEUploadReq{},
+		&pbattachment.AbortE2EEUploadReq{},
+		&pbattachment.GetE2EEAttachmentURLReq{},
+		&pbattachment.ListAttachmentLifecycleEventsReq{},
+		&pbattachment.AttachmentDescriptor{},
+		&pbattachment.AttachmentLifecycleEvent{},
+	}
+	for _, message := range messages {
+		typ := reflect.TypeOf(message).Elem()
+		for i := 0; i < typ.NumField(); i++ {
+			field := typ.Field(i)
+			if !field.IsExported() {
+				continue
+			}
+			lowered := strings.ToLower(field.Name)
+			for _, word := range forbidden {
+				if strings.Contains(lowered, word) {
+					t.Fatalf("%s.%s must not carry a plaintext-sensitive property (%q)",
+						typ.Name(), field.Name, word)
+				}
+			}
+		}
 	}
 }
