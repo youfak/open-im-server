@@ -683,6 +683,13 @@ func (m *AttachmentMongo) CountReferences(ctx context.Context, objectID string) 
 	return count, nil
 }
 
+// RecountReferences returns the authoritative count. This implementation keeps
+// no separate counter, so there is nothing to repair; an implementation that
+// caches a counter must recompute it from the authoritative collection here.
+func (m *AttachmentMongo) RecountReferences(ctx context.Context, objectID string) (int64, error) {
+	return m.CountReferences(ctx, objectID)
+}
+
 // CreateDeleteTask is idempotent on the idempotency key: a repeated delete
 // request returns the task that already exists instead of creating a second
 // physical deletion.

@@ -376,6 +376,15 @@ type AttachmentStore interface {
 	// A counter can drift, so it must never be the sole basis for a deletion.
 	CountReferences(ctx context.Context, objectID string) (int64, error)
 
+	// RecountReferences recomputes the advisory counter from the authoritative
+	// reference set of the object and returns the authoritative count.
+	//
+	// It exists so a drifted counter can be repaired without a caller ever
+	// supplying a number: the store counts its own authoritative set. A
+	// reconciliation still has to compare CountReferences with ListReferences
+	// to detect the drift in the first place.
+	RecountReferences(ctx context.Context, objectID string) (int64, error)
+
 	// CreateDeleteTask persists a physical deletion.
 	//
 	// It must be idempotent on IdempotencyKey: a repeated request returns the

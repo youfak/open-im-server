@@ -346,6 +346,15 @@ func (m *AttachmentMemory) CountReferences(ctx context.Context, objectID string)
 	return m.refCount[objectID], nil
 }
 
+// RecountReferences repairs the advisory counter from the authoritative set.
+func (m *AttachmentMemory) RecountReferences(ctx context.Context, objectID string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := int64(len(m.refs[objectID]))
+	m.refCount[objectID] = n
+	return n, nil
+}
+
 func (m *AttachmentMemory) CreateDeleteTask(ctx context.Context, t *AttachmentDeleteTask) (*AttachmentDeleteTask, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
