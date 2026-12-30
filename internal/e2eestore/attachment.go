@@ -361,6 +361,17 @@ type AttachmentStore interface {
 	// TTL or an object-storage lifecycle rule.
 	ListExpiredObjects(ctx context.Context, nowMs int64, limit int) ([]*AttachmentObject, error)
 
+	// ListDestructionDueObjects returns objects whose ALL-DEVICE DESTRUCTION
+	// deadline ended at or before nowMs and whose destruction has not been
+	// announced yet.
+	//
+	// It covers every reviewed state on purpose, including DELETED: a
+	// destruction deadline that ends after a storage expiry already reclaimed
+	// and verified the remote copy must still be announced, so a client
+	// destroys the copy it already downloaded. An object whose origin is
+	// already a destruction has been announced and is not returned again.
+	ListDestructionDueObjects(ctx context.Context, nowMs int64, limit int) ([]*AttachmentObject, error)
+
 	// CreateUploadSession stores a new upload session. The upload ID must be
 	// unique.
 	CreateUploadSession(ctx context.Context, s *AttachmentUploadSession) error

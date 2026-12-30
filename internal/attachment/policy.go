@@ -257,6 +257,11 @@ const (
 	DeadlineMessageExpiration DeadlineKind = 4
 	// DeadlineAttachmentDestruction is the ALL-DEVICE DESTRUCTION deadline.
 	DeadlineAttachmentDestruction DeadlineKind = 5
+	// DeadlineUnreferenced reclaims an upload that no message ever referenced.
+	//
+	// No client ever received such an object, so it removes the remote copy and
+	// never obliges a client to destroy anything.
+	DeadlineUnreferenced DeadlineKind = 6
 )
 
 // DestroysEveryCopy reports whether a deadline obliges a client to destroy its
@@ -305,12 +310,29 @@ func EarliestDeadline(candidates ...Deadline) (Deadline, bool) {
 		if one.Kind == DeadlineNone || one.At <= 0 {
 			continue
 		}
-		switch {
-		case !found:
+		if !found {
 			out, found = one, true
-		case one.At < out.At:
+			continue
+		}
+		if one.At < out.At {
 			out = one
-		case one.At == out.At && one.Kind.DestroysEveryCopy() && !out.Kind.DestroysEveryCopy():
+			continue
+		}
+		if one.At > out.At {
+			continue
+		}
+		// Same instant. The kind that destroys every controlled copy wins, so a
+		// destruction is never masked by a storage expiry. Among kinds of the
+		// same strength the smaller kind value wins, so the answer never depends
+		// on the order the candidates were passed in.
+		oneDestroys, outDestroys := one.Kind.DestroysEveryCopy(), out.Kind.DestroysEveryCopy()
+		if oneDestroys != outDestroys {
+			if oneDestroys {
+				out = one
+			}
+			continue
+		}
+		if one.Kind < out.Kind {
 			out = one
 		}
 	}

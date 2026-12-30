@@ -270,6 +270,41 @@ func TestADestructionIsNeverMaskedByAStorageExpiryOnTheSameInstant(t *testing.T)
 	}
 }
 
+func TestTheAnswerOnTheSameInstantNeverDependsOnTheCandidateOrder(t *testing.T) {
+	// Two lifetimes of the same strength on the same instant: the answer must
+	// still be the same one, whichever order they arrive in.
+	first, found := EarliestDeadline(
+		Deadline{Kind: DeadlineUnreferenced, At: 4_000},
+		Deadline{Kind: DeadlineServerStorage, At: 4_000},
+	)
+	if !found || first.Kind != DeadlineServerStorage {
+		t.Fatalf("expected the storage deadline, got %+v (found=%v)", first, found)
+	}
+	second, _ := EarliestDeadline(
+		Deadline{Kind: DeadlineServerStorage, At: 4_000},
+		Deadline{Kind: DeadlineUnreferenced, At: 4_000},
+	)
+	if second.Kind != first.Kind || second.At != first.At {
+		t.Fatalf("the answer must not depend on the candidate order, got %+v and %+v", first, second)
+	}
+
+	// Two destroying lifetimes on the same instant are equally deterministic.
+	third, _ := EarliestDeadline(
+		Deadline{Kind: DeadlineAttachmentDestruction, At: 4_000},
+		Deadline{Kind: DeadlineMessageExpiration, At: 4_000},
+	)
+	fourth, _ := EarliestDeadline(
+		Deadline{Kind: DeadlineMessageExpiration, At: 4_000},
+		Deadline{Kind: DeadlineAttachmentDestruction, At: 4_000},
+	)
+	if third.Kind != fourth.Kind || third.At != fourth.At {
+		t.Fatalf("the answer must not depend on the candidate order, got %+v and %+v", third, fourth)
+	}
+	if !third.Kind.DestroysEveryCopy() {
+		t.Fatal("both candidates destroy every controlled copy")
+	}
+}
+
 func TestAPermanentStorageLifetimeProducesNoDeadline(t *testing.T) {
 	permanent := StorageDeadline(1000, 0)
 	if permanent.At != 0 || permanent.Kind != DeadlineServerStorage {
@@ -290,8 +325,9 @@ func TestOnlyTheDestroyingKindsObligeAClientToDestroyALocalCopy(t *testing.T) {
 		DeadlineSessionLifecycle:      true,
 		DeadlineMessageExpiration:     true,
 		DeadlineAttachmentDestruction: true,
+		DeadlineUnreferenced:          false,
 	}
-	for kind := DeadlineNone; kind <= DeadlineAttachmentDestruction; kind++ {
+	for kind := DeadlineNone; kind <= DeadlineUnreferenced; kind++ {
 		if got := kind.DestroysEveryCopy(); got != destroying[kind] {
 			t.Fatalf("kind %d: expected destroys=%v, got %v", int32(kind), destroying[kind], got)
 		}

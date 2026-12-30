@@ -600,6 +600,55 @@ func TestExpiryScanCoversBothLifetimesAndSkipsObjectsBeingDeleted(t *testing.T) 
 	}
 }
 
+func TestDestructionScanCoversEveryStateAndSkipsAnAnnouncedDestruction(t *testing.T) {
+	ctx := context.Background()
+	m := NewAttachmentMemory()
+
+	due := newAttachmentObject("obj-due", "user-a")
+	due.State = AttachmentStateActive
+	due.AttachmentDestroyAt = 1000
+
+	// A destruction deadline that ends after a storage expiry already
+	// reclaimed the remote copy must still be found.
+	reclaimed := newAttachmentObject("obj-reclaimed", "user-a")
+	reclaimed.State = AttachmentStateDeleted
+	reclaimed.ReclaimOrigin = AttachmentReclaimOriginStorageExpiry
+	reclaimed.AttachmentDestroyAt = 1000
+
+	announced := newAttachmentObject("obj-announced", "user-a")
+	announced.State = AttachmentStateDeletePending
+	announced.ReclaimOrigin = AttachmentReclaimOriginDestruction
+	announced.AttachmentDestroyAt = 1000
+
+	later := newAttachmentObject("obj-later", "user-a")
+	later.State = AttachmentStateActive
+	later.AttachmentDestroyAt = 9000
+
+	never := newAttachmentObject("obj-never", "user-a")
+	never.State = AttachmentStateActive
+
+	unknown := newAttachmentObject("obj-unknown", "user-a")
+	unknown.State = AttachmentState(0)
+	unknown.AttachmentDestroyAt = 1000
+
+	for _, o := range []*AttachmentObject{due, reclaimed, announced, later, never, unknown} {
+		if err := m.CreateObject(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := m.ListDestructionDueObjects(ctx, 2000, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := make(map[string]bool, len(got))
+	for _, o := range got {
+		ids[o.ObjectID] = true
+	}
+	if len(ids) != 2 || !ids["obj-due"] || !ids["obj-reclaimed"] {
+		t.Fatalf("only the two unannounced due objects may be scanned, got %v", ids)
+	}
+}
+
 func TestUsageAccumulatesWithoutAFileTypeDimension(t *testing.T) {
 	ctx := context.Background()
 	m := NewAttachmentMemory()

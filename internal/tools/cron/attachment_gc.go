@@ -182,6 +182,18 @@ func (c *cronServer) withLock(ctx context.Context, name string, task func()) {
 // The sweeps only plan: they revoke access, ask the authoritative reviewer and
 // persist delete tasks. The worker performs the physical deletion.
 func runAttachmentScans(ctx context.Context, scanner *attachment.Scanner, limit int, orphanIdleMs int64, uploadPrefix string) {
+	// The destruction sweep runs first: an all-device destruction that is
+	// already due must never be masked by a storage-only reclaim in the same
+	// pass.
+	if report, err := scanner.ScanDestructionDue(ctx, limit); err != nil {
+		log.ZError(ctx, "attachment gc: destruction sweep failed", err)
+	} else {
+		log.ZInfo(ctx, "attachment gc: destruction sweep finished",
+			"examined", report.Examined, "announced", report.Announced,
+			"planned", report.Planned, "blocked", report.Blocked,
+			"skipped", report.Skipped, "errors", report.Errors, "tasks", report.Tasks)
+	}
+
 	if report, err := scanner.ScanExpired(ctx, limit); err != nil {
 		log.ZError(ctx, "attachment gc: expired sweep failed", err)
 	} else {

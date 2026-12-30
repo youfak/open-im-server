@@ -56,6 +56,11 @@ var reconcileStates = []e2eestore.AttachmentState{
 // ScanReport is the outcome of one sweep.
 type ScanReport struct {
 	Examined int
+	// Announced counts objects whose all-device destruction this sweep
+	// announced. An announcement revokes access and publishes
+	// DESTROY_REQUESTED; it does not by itself mean a physical deletion was
+	// planned.
+	Announced int
 	// Planned counts objects for which delete tasks exist after the sweep.
 	Planned int
 	// Blocked counts objects the authoritative review refused to reclaim.
@@ -173,6 +178,15 @@ func (s *Scanner) ScanExpired(ctx context.Context, limit int) (ScanReport, error
 	}
 	report := ScanReport{Examined: len(objects)}
 	for _, o := range objects {
+		// A destruction that is already due must never be masked by a
+		// storage-only reclaim: reclaiming the remote copy here would record a
+		// storage-expiry origin and publish STORAGE_EXPIRED for an attachment
+		// whose every controlled copy has to be destroyed. ScanDestructionDue
+		// announces it.
+		if d, fired := FiredDeadline(o, now); fired && d.Kind == DeadlineAttachmentDestruction {
+			report.Skipped++
+			continue
+		}
 		switch o.State {
 		case e2eestore.AttachmentStateBound, e2eestore.AttachmentStateActive:
 			if !StorageLifetimeEnded(o, now) {
@@ -465,4 +479,77 @@ func (s *Scanner) ReconcileReferences(ctx context.Context, limit int) (Reconcile
 		}
 	}
 	return report, nil
+}
+
+// ScanDestructionDue announces an all-device destruction whose deadline ended.
+//
+// It is the sweep that makes AttachmentDestroyAt real: without it the deadline
+// is stored and never read, so an attachment that has to be destroyed
+// everywhere keeps its remote copy and every client keeps the copy it already
+// downloaded.
+//
+// Access is revoked and DESTROY_REQUESTED is published before anything else,
+// because a destruction must take effect immediately and must not wait for
+// references, for a pending upload or for the physical deletion (AGENTS.md
+// section 16.7). The authoritative review then decides whether the physical
+// deletion may be planned, and a record whose remote copy was already reclaimed
+// and verified gets no second physical deletion.
+func (s *Scanner) ScanDestructionDue(ctx context.Context, limit int) (ScanReport, error) {
+	limit = clampScanLimit(limit)
+	now := s.now()
+	objects, err := s.store.ListDestructionDueObjects(ctx, now, limit)
+	if err != nil {
+		return ScanReport{}, err
+	}
+	report := ScanReport{Examined: len(objects)}
+	for _, o := range objects {
+		if !DestructionDue(o, now) {
+			report.Skipped++
+			continue
+		}
+		s.destroyDue(ctx, o, &report)
+	}
+	return report, nil
+}
+
+// destroyDue revokes access for an all-device destruction and plans the
+// physical deletion when one is still needed.
+func (s *Scanner) destroyDue(ctx context.Context, o *e2eestore.AttachmentObject, report *ScanReport) {
+	conversationID, seq := s.destructionTarget(ctx, o.ObjectID)
+	if _, err := s.manager.RequestDestruction(ctx, o.ObjectID, conversationID, seq); err != nil {
+		s.fail(ctx, report, "requesting destruction", o.ObjectID, err)
+		return
+	}
+	report.Announced++
+	// A record whose remote copy was already reclaimed and verified is
+	// terminal: the announcement above is all that is left to do, and planning
+	// a second physical deletion would ask the worker to delete something that
+	// is already gone.
+	if IsTerminal(o.State) {
+		return
+	}
+	s.planObject(ctx, o.ObjectID, ReclaimReasonDestruction, report)
+}
+
+// destructionTarget returns the conversation and the sequence a destruction
+// event is routed to.
+//
+// A deadline has no caller, so the authoritative reference set is the only
+// place a conversation comes from. A derived link is skipped: it names an
+// object, not a message. An object no message references publishes the event
+// without one, exactly like the other lifecycle events do.
+func (s *Scanner) destructionTarget(ctx context.Context, objectID string) (string, int64) {
+	refs, err := s.store.ListReferences(ctx, objectID)
+	if err != nil {
+		s.logger.Error(ctx, "attachment scan: reading references for a destruction event failed", err,
+			"objectID", objectID)
+		return "", 0
+	}
+	for _, ref := range refs {
+		if ref.Kind == e2eestore.AttachmentReferenceDerived {
+			continue
+		}
+		return ref.ConversationID, ref.Seq
+	}
+	return "", 0
 }

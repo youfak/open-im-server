@@ -199,6 +199,11 @@ func NewAttachmentMongo(db *mongo.Database) (*AttachmentMongo, error) {
 		mongo.IndexModel{
 			Keys: bson.D{{Key: "state", Value: 1}, {Key: "unreferenced_expires_at", Value: 1}},
 		},
+		// Serves the destruction-deadline scan, so an all-device destruction
+		// never depends on a database TTL either.
+		mongo.IndexModel{
+			Keys: bson.D{{Key: "state", Value: 1}, {Key: "attachment_destroy_at", Value: 1}},
+		},
 	); err != nil {
 		return nil, err
 	}
@@ -553,6 +558,40 @@ func (m *AttachmentMongo) ListExpiredObjects(ctx context.Context, nowMs int64, l
 	docs, err := mongoutil.Find[*attachmentObjectDoc](ctx, m.objects, filter, opt)
 	if err != nil {
 		return nil, wrapStoreError("list expired attachment objects", err)
+	}
+	out := make([]*AttachmentObject, 0, len(docs))
+	for _, doc := range docs {
+		out = append(out, docToAttachmentObject(doc))
+	}
+	return out, nil
+}
+
+func (m *AttachmentMongo) ListDestructionDueObjects(ctx context.Context, nowMs int64, limit int) ([]*AttachmentObject, error) {
+	filter := bson.M{
+		"state": bson.M{"$in": []AttachmentState{
+			AttachmentStatePendingUpload,
+			AttachmentStateUploading,
+			AttachmentStateUploaded,
+			AttachmentStateBound,
+			AttachmentStateActive,
+			AttachmentStateExpired,
+			AttachmentStateDeletePending,
+			AttachmentStateDeleting,
+			AttachmentStateDeleted,
+			AttachmentStateDeleteFailed,
+			AttachmentStateOrphaned,
+			AttachmentStateRetentionBlocked,
+		}},
+		"attachment_destroy_at": bson.M{"$gt": int64(0), "$lte": nowMs},
+		"reclaim_origin":        bson.M{"$ne": AttachmentReclaimOriginDestruction},
+	}
+	opt := options.Find().SetSort(bson.D{{Key: "created_at", Value: 1}, {Key: "object_id", Value: 1}})
+	if limit > 0 {
+		opt.SetLimit(int64(limit))
+	}
+	docs, err := mongoutil.Find[*attachmentObjectDoc](ctx, m.objects, filter, opt)
+	if err != nil {
+		return nil, wrapStoreError("list destruction-due attachment objects", err)
 	}
 	out := make([]*AttachmentObject, 0, len(docs))
 	for _, doc := range docs {

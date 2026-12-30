@@ -134,6 +134,26 @@ func acceptsExpiryScan(s AttachmentState) bool {
 	}
 }
 
+// acceptsDestructionScan reports whether an object in this state may still be
+// picked up by a destruction-deadline scan.
+//
+// Every reviewed state is scanned, because the announcement has to survive a
+// storage expiry that already reclaimed the remote copy. An unspecified state is
+// never scanned: an object whose state is unknown must not be reclaimed blindly.
+func acceptsDestructionScan(s AttachmentState) bool {
+	switch s {
+	case AttachmentStatePendingUpload, AttachmentStateUploading,
+		AttachmentStateUploaded, AttachmentStateBound,
+		AttachmentStateActive, AttachmentStateExpired,
+		AttachmentStateDeletePending, AttachmentStateDeleting,
+		AttachmentStateDeleted, AttachmentStateDeleteFailed,
+		AttachmentStateOrphaned, AttachmentStateRetentionBlocked:
+		return true
+	default:
+		return false
+	}
+}
+
 func (m *AttachmentMemory) CreateObject(ctx context.Context, o *AttachmentObject) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -212,6 +232,34 @@ func (m *AttachmentMemory) ListExpiredObjects(ctx context.Context, nowMs int64, 
 		storageExpired := o.StorageExpiresAt > 0 && o.StorageExpiresAt <= nowMs
 		unreferencedExpired := o.UnreferencedExpiresAt > 0 && o.UnreferencedExpiresAt <= nowMs
 		if !storageExpired && !unreferencedExpired {
+			continue
+		}
+		out = append(out, cloneAttachmentObject(o))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt < out[j].CreatedAt
+		}
+		return out[i].ObjectID < out[j].ObjectID
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *AttachmentMemory) ListDestructionDueObjects(ctx context.Context, nowMs int64, limit int) ([]*AttachmentObject, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*AttachmentObject, 0)
+	for _, o := range m.objects {
+		if !acceptsDestructionScan(o.State) {
+			continue
+		}
+		if o.AttachmentDestroyAt <= 0 || o.AttachmentDestroyAt > nowMs {
+			continue
+		}
+		if o.ReclaimOrigin == AttachmentReclaimOriginDestruction {
 			continue
 		}
 		out = append(out, cloneAttachmentObject(o))
