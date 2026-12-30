@@ -96,3 +96,23 @@ keyPackageLowWatermark: 10
 # Per-device request rate for the inventory.
 keyPackageUploadsPerMinute: 60
 keyPackageFetchesPerMinute: 120
+
+# Capability negotiation (AGENTS.md section 45).
+#
+# Longest lifetime a capability declaration may declare, in milliseconds. A
+# declaration that would outlive it is refused instead of being cached.
+capabilityTTLMs: 604800000
+
+# Minimum policy of a conversation: every device must declare these. Names are
+# the protocol enum names. An unknown name makes an enabled deployment refuse to
+# start. CAPABILITY_WEBRTC and CAPABILITY_MEDIA_E2EE are off in this phase and
+# must never appear here.
+requiredCapabilities: []
+
+# Subset whose absence must block the operation and prompt for an update, rather
+# than only hiding a feature.
+securityRequiredCapabilities: []
+
+# Option names this deployment understands. A mandatory option outside this list
+# is refused, because an option nobody understands must never be ignored.
+knownCapabilityOptions: []

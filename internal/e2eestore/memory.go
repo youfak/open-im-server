@@ -38,6 +38,8 @@ type Memory struct {
 	bindings   map[string]*TokenBinding
 	logins     map[string][]*LoginRecord
 	packages   map[string]*KeyPackage
+	// capabilities holds the last accepted declaration of each device.
+	capabilities map[string]*CapabilityRecord
 	// claims maps a claim identity to the package key it took, so a retried
 	// operation returns the same package instead of consuming a second one.
 	claims map[string]string
@@ -48,15 +50,16 @@ type Memory struct {
 // NewMemory returns an empty in-memory store.
 func NewMemory() *Memory {
 	return &Memory{
-		accounts:   make(map[string]*AccountState),
-		devices:    make(map[string]*Device),
-		trust:      make(map[string][]*TrustRecord),
-		challenges: make(map[string]*Challenge),
-		entries:    make(map[string]*DirectoryEntry),
-		bindings:   make(map[string]*TokenBinding),
-		logins:     make(map[string][]*LoginRecord),
-		packages:   make(map[string]*KeyPackage),
-		claims:     make(map[string]string),
+		accounts:     make(map[string]*AccountState),
+		devices:      make(map[string]*Device),
+		trust:        make(map[string][]*TrustRecord),
+		challenges:   make(map[string]*Challenge),
+		entries:      make(map[string]*DirectoryEntry),
+		bindings:     make(map[string]*TokenBinding),
+		logins:       make(map[string][]*LoginRecord),
+		packages:     make(map[string]*KeyPackage),
+		capabilities: make(map[string]*CapabilityRecord),
+		claims:       make(map[string]string),
 	}
 }
 
@@ -546,6 +549,56 @@ func (m *Memory) DeleteKeyPackages(ctx context.Context, userID, deviceID string)
 		}
 	}
 	return nil
+}
+
+func cloneCapabilityRecord(r *CapabilityRecord) *CapabilityRecord {
+	if r == nil {
+		return nil
+	}
+	c := *r
+	c.Capabilities = append([]int32(nil), r.Capabilities...)
+	c.Options = append([]CapabilityOption(nil), r.Options...)
+	c.Signature = append([]byte(nil), r.Signature...)
+	return &c
+}
+
+func (m *Memory) UpsertCapabilities(ctx context.Context, r *CapabilityRecord) error {
+	if r == nil {
+		return ErrNotFound
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := deviceKey(r.UserID, r.DeviceID)
+	// A declaration that is not strictly newer is a replay: it must never
+	// replace what the server already accepted.
+	if existing, ok := m.capabilities[key]; ok && existing.CapabilityVersion >= r.CapabilityVersion {
+		return ErrConflict
+	}
+	m.capabilities[key] = cloneCapabilityRecord(r)
+	return nil
+}
+
+func (m *Memory) GetCapabilities(ctx context.Context, userID, deviceID string) (*CapabilityRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	record, ok := m.capabilities[deviceKey(userID, deviceID)]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return cloneCapabilityRecord(record), nil
+}
+
+func (m *Memory) ListCapabilities(ctx context.Context, userID string) ([]*CapabilityRecord, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []*CapabilityRecord
+	for _, record := range m.capabilities {
+		if record.UserID == userID {
+			out = append(out, cloneCapabilityRecord(record))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].DeviceID < out[j].DeviceID })
+	return out, nil
 }
 
 func (m *Memory) Close(ctx context.Context) error { return nil }

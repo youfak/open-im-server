@@ -18,6 +18,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 
 	"github.com/fxamacker/cbor/v2"
@@ -60,6 +61,11 @@ const (
 	// of another device. An unauthorized device must never receive key
 	// material, so the requester signs as well.
 	DomainKeyPackageFetch = "device.key-package-fetch"
+	// DomainCapabilityReport authenticates a capability declaration. The device
+	// itself signs its identity, key version, versions, cipher suite and declared
+	// capabilities with the Device Signing Key, so a report cannot be replayed
+	// across devices or downgraded to an older capability version.
+	DomainCapabilityReport = "device.capability-report"
 )
 
 // Ed25519 key and signature lengths. A public key or signature of any other
@@ -289,6 +295,83 @@ func KeyPackageFetchSigningInput(h Header, requesterDeviceID, targetUserID, targ
 		cipherSuite,
 		oneTime,
 		uint64(nonNegative(requesterKeyVersion)),
+	})
+}
+
+// CapabilityOption is one named option carried by a capability report.
+//
+// A mandatory option changes the safety of the declared capabilities, so a peer
+// that does not understand it must reject the declaration rather than ignore it.
+type CapabilityOption struct {
+	Name      string
+	Mandatory bool
+}
+
+// CapabilityReportSigningInput is signed by the device itself with its Device
+// Signing Key. The header carries the tenant, account, operation and validity
+// window; the tail binds the exact capability declaration.
+//
+// Capabilities and options are canonicalized internally so the signed bytes do
+// not depend on the order a caller happened to pass: capabilities are sorted
+// ascending by value and options ascending by option name (bytewise).
+// Duplicate capabilities, duplicate option names and an empty option name are
+// refused instead of silently dropped, because such a declaration is not well
+// formed.
+func CapabilityReportSigningInput(
+	h Header,
+	deviceID string,
+	keyVersion, capabilityVersion int64,
+	sdkVersion, protocolVersion, minSecureVersion, maxSecureVersion, cipherSuite string,
+	capabilities []int32,
+	options []CapabilityOption,
+	deprecated bool,
+) ([]byte, error) {
+	values := make([]uint64, len(capabilities))
+	for i, capability := range capabilities {
+		values[i] = uint64(nonNegative(int64(capability)))
+	}
+	sort.Slice(values, func(i, j int) bool { return values[i] < values[j] })
+	for i := 1; i < len(values); i++ {
+		if values[i] == values[i-1] {
+			return nil, fmt.Errorf("e2ee: duplicate capability value %d", values[i])
+		}
+	}
+	encodedCapabilities := make([]any, len(values))
+	for i, value := range values {
+		encodedCapabilities[i] = value
+	}
+
+	sortedOptions := append([]CapabilityOption(nil), options...)
+	for _, option := range sortedOptions {
+		if option.Name == "" {
+			return nil, errors.New("e2ee: capability option name must not be empty")
+		}
+	}
+	sort.Slice(sortedOptions, func(i, j int) bool {
+		return sortedOptions[i].Name < sortedOptions[j].Name
+	})
+	for i := 1; i < len(sortedOptions); i++ {
+		if sortedOptions[i].Name == sortedOptions[i-1].Name {
+			return nil, fmt.Errorf("e2ee: duplicate capability option %q", sortedOptions[i].Name)
+		}
+	}
+	encodedOptions := make([]any, len(sortedOptions))
+	for i, option := range sortedOptions {
+		encodedOptions[i] = []any{option.Name, option.Mandatory}
+	}
+
+	return encodeSigningInput(DomainCapabilityReport, h, []any{
+		deviceID,
+		uint64(nonNegative(keyVersion)),
+		uint64(nonNegative(capabilityVersion)),
+		sdkVersion,
+		protocolVersion,
+		minSecureVersion,
+		maxSecureVersion,
+		cipherSuite,
+		encodedCapabilities,
+		encodedOptions,
+		deprecated,
 	})
 }
 

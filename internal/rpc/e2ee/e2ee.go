@@ -69,6 +69,11 @@ type Config struct {
 	TokenKicker TokenKicker
 	// Now returns Unix milliseconds. It exists so tests can pin time.
 	Now func() int64
+	// Members resolves the devices of a conversation for capability
+	// negotiation. A deployment wires the existing membership lookup. Without
+	// it, NegotiateCapabilities answers UNIMPLEMENTED instead of computing an
+	// intersection from an unknown member set.
+	Members ConversationDevices
 }
 
 // e2eeServer implements the E2EE service.
@@ -97,6 +102,13 @@ type e2eeServer struct {
 type capabilityServer struct {
 	pbcapability.UnimplementedCapabilityServiceServer
 	config *Config
+	// store is nil when the deployment does not offer E2EE. Every
+	// negotiation RPC then answers UNIMPLEMENTED rather than a result.
+	store  e2eestore.Store
+	now    func() int64
+	policy capabilityPolicy
+	// members resolves the devices of a conversation.
+	members ConversationDevices
 }
 
 // Start registers the E2EE services on the given gRPC server.
@@ -133,10 +145,19 @@ func Start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegist
 	}
 
 	pbe2ee.RegisterE2EEServiceServer(server, &e2eeServer{config: cfg})
-	pbcapability.RegisterCapabilityServiceServer(server, &capabilityServer{config: cfg})
 
 	deviceService := "not registered (deployment does not offer E2EE)"
+	var store e2eestore.Store
+	var policy capabilityPolicy
 	if cfg.RpcConfig.Enabled {
+		// An unknown capability name, or a policy that requires a capability
+		// this phase keeps off, must stop the deployment instead of silently
+		// producing a weaker policy.
+		parsedPolicy, err := parseCapabilityPolicy(cfg)
+		if err != nil {
+			return err
+		}
+		policy = parsedPolicy
 		seed, err := base64.StdEncoding.DecodeString(cfg.RpcConfig.DirectorySigningKeySeed)
 		if err != nil || len(seed) != ed25519.SeedSize {
 			// Without the independent directory signing key the deployment
@@ -154,7 +175,7 @@ func Start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegist
 			keyID = "dir-" + hex.EncodeToString(sum[:8])
 		}
 
-		store := cfg.Store
+		store = cfg.Store
 		if store == nil {
 			dbb := dbbuild.NewBuilder(&cfg.MongoConfig, &cfg.RedisConfig)
 			mgocli, err := dbb.Mongo(ctx)
@@ -178,6 +199,14 @@ func Start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegist
 		})
 		deviceService = "registered"
 	}
+
+	pbcapability.RegisterCapabilityServiceServer(server, &capabilityServer{
+		config:  cfg,
+		store:   store,
+		now:     cfg.Now,
+		policy:  policy,
+		members: cfg.Members,
+	})
 
 	healthServer := health.NewServer()
 	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
@@ -218,13 +247,20 @@ func (s *e2eeServer) GetStatus(ctx context.Context, req *pbe2ee.GetStatusReq) (*
 }
 
 // GetMinimumSecureVersion returns the lowest client version this deployment
-// accepts. A client below it must be refused, not downgraded.
+// accepts, together with the minimum capability policy. A client below it must
+// be refused, not downgraded.
 func (s *capabilityServer) GetMinimumSecureVersion(ctx context.Context, req *pbcapability.GetMinimumSecureVersionReq) (*pbcapability.GetMinimumSecureVersionResp, error) {
 	return &pbcapability.GetMinimumSecureVersionResp{
 		Minimum: &pbcapability.MinimumSecureVersion{
 			RequiredVersion: s.config.RpcConfig.MinSecureVersion,
 			EffectiveAt:     0,
 			Reason:          "deployment policy",
+		},
+		Policy: &pbcapability.CapabilityPolicy{
+			Required:         s.policy.required,
+			SecurityRequired: s.policy.securityRequired,
+			PolicyVersion:    s.policy.version,
+			EvaluatedAt:      time.Now().UnixMilli(),
 		},
 	}, nil
 }

@@ -373,6 +373,25 @@ type E2EE struct {
 	KeyPackageFetchesPerMinute int `yaml:"keyPackageFetchesPerMinute"`
 	// ChallengeTTLMs bounds the life of a single-use authorization challenge.
 	ChallengeTTLMs int64 `yaml:"challengeTTLMs"`
+
+	// Capability negotiation (AGENTS.md section 45).
+	//
+	// CapabilityTTLMs caps how long a capability declaration may stay valid.
+	// A declaration that would outlive it is refused instead of being cached
+	// indefinitely. Zero means "use the built-in default".
+	CapabilityTTLMs int64 `yaml:"capabilityTTLMs"`
+	// RequiredCapabilities is the minimum policy of a conversation: every
+	// device of the conversation must declare them. Names are the protocol
+	// enum names, for example CAPABILITY_SINGLE_CHAT_E2EE. An unknown name
+	// makes an enabled deployment refuse to start.
+	RequiredCapabilities []string `yaml:"requiredCapabilities"`
+	// SecurityRequiredCapabilities is the subset whose absence must block the
+	// operation and prompt for an update, instead of only hiding a feature.
+	SecurityRequiredCapabilities []string `yaml:"securityRequiredCapabilities"`
+	// KnownCapabilityOptions lists the option names this deployment
+	// understands. A mandatory option outside this list is refused: an option
+	// nobody understands must never be silently ignored.
+	KnownCapabilityOptions []string `yaml:"knownCapabilityOptions"`
 }
 
 func (e *E2EE) GetConfigFileName() string {

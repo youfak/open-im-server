@@ -660,6 +660,11 @@ func (s *deviceServer) RevokeDevice(ctx context.Context, req *pbdevice.RevokeDev
 		if err := s.store.DeleteKeyPackages(ctx, userID, target.DeviceID); err != nil {
 			return nil, err
 		}
+		// The cached capability declaration of this device is deliberately
+		// kept: deleting it would drop the monotonic watermark, and a
+		// replayed older declaration would then be accepted as a first one.
+		// A device that may no longer act is excluded by its trust state
+		// when it reports capabilities and when a negotiation is computed.
 		if s.kick != nil && len(bindings) > 0 {
 			tokens := make([]string, 0, len(bindings))
 			for _, b := range bindings {

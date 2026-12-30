@@ -175,14 +175,6 @@ func TestUnimplementedNeverReportsSuccess(t *testing.T) {
 			_, err := pbe2ee.NewE2EEServiceClient(conn).UpdateConversationSecurityState(ctx, &pbe2ee.UpdateConversationSecurityStateReq{})
 			return err
 		}},
-		{"Capability.ReportCapabilities", func() error {
-			_, err := pbcapability.NewCapabilityServiceClient(conn).ReportCapabilities(ctx, &pbcapability.ReportCapabilitiesReq{})
-			return err
-		}},
-		{"Capability.NegotiateCapabilities", func() error {
-			_, err := pbcapability.NewCapabilityServiceClient(conn).NegotiateCapabilities(ctx, &pbcapability.NegotiateCapabilitiesReq{ConversationID: "sg_1"})
-			return err
-		}},
 	}
 
 	for _, tc := range cases {

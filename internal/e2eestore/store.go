@@ -245,6 +245,60 @@ type KeyPackageClaim struct {
 	NowMs             int64
 }
 
+// CapabilityOption is one named option of a capability declaration.
+//
+// A mandatory option must be understood by the peer: an option nobody
+// understands must never be silently ignored, because it may carry a security
+// requirement (AGENTS.md section 45). A non-mandatory option only affects an
+// ordinary feature and may be ignored.
+type CapabilityOption struct {
+	Name      string
+	Mandatory bool
+}
+
+// CapabilityRecord is the last accepted capability declaration of one device
+// (AGENTS.md section 45).
+//
+// It is authenticated: the declaration is signed by the device signing key and
+// the server verifies it against the stored public key of that device. A
+// declaration is never trusted for what it claims about a protocol: it only
+// records what this build says it can do, and it never substitutes for actual
+// protocol verification.
+//
+// Nothing secret is stored here: versions, suite names, capability values and
+// option names are metadata.
+type CapabilityRecord struct {
+	UserID   string
+	DeviceID string
+
+	// CapabilityVersion is monotonic per device. A declaration whose version
+	// is not strictly greater than the stored one must be refused: an older
+	// declaration is a replay and must never replace a newer one.
+	CapabilityVersion int64
+
+	SdkVersion       string
+	ProtocolVersion  string
+	MinSecureVersion string
+	MaxSecureVersion string
+	CipherSuite      string
+
+	Capabilities []int32
+	Options      []CapabilityOption
+
+	Deprecated bool
+
+	IssuedAt  int64
+	ExpiresAt int64
+
+	KeyVersion            int64
+	Signature             []byte
+	SignatureAlgorithm    int32
+	SignatureInputVersion string
+	TenantID              string
+
+	StoredAt int64
+}
+
 // TokenBinding records which device a token was issued to.
 //
 // The JWT issued by the auth domain carries no device claim, so the binding is
@@ -415,6 +469,27 @@ type Store interface {
 	// DeleteKeyPackages removes every package of one device, claimed or not.
 	// A revocation must take the inventory of that device out of circulation.
 	DeleteKeyPackages(ctx context.Context, userID, deviceID string) error
+
+	// UpsertCapabilities stores the capability declaration of one device.
+	//
+	// It must refuse the write with ErrConflict when the stored record has a
+	// CapabilityVersion greater than or equal to the incoming one, so a
+	// replayed older declaration can never replace a newer one.
+	UpsertCapabilities(ctx context.Context, r *CapabilityRecord) error
+
+	// GetCapabilities returns the stored declaration of one device, or
+	// ErrNotFound. An expired declaration must still be returned: expiry is a
+	// policy decision of the caller, not a reason to hide state.
+	GetCapabilities(ctx context.Context, userID, deviceID string) (*CapabilityRecord, error)
+
+	// ListCapabilities returns every stored declaration of an account.
+	ListCapabilities(ctx context.Context, userID string) ([]*CapabilityRecord, error)
+
+	// There is deliberately no delete for a capability declaration: removing
+	// the record would also remove the monotonic watermark, so a replayed
+	// older declaration would be accepted as if it were the first one. A
+	// device that may no longer act is excluded by its trust state when the
+	// declaration is reported and when a negotiation is computed.
 
 	// Close releases the resources of the store.
 	Close(ctx context.Context) error

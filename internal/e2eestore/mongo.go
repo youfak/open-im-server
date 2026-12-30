@@ -37,6 +37,7 @@ const (
 	tokenBindingCollectionName = "e2ee_device_token_binding"
 	loginRecordCollectionName  = "e2ee_device_login_record"
 	keyPackageCollectionName   = "e2ee_key_package"
+	capabilityCollectionName   = "e2ee_device_capability"
 	sequenceCollectionName     = "e2ee_sequence"
 
 	globalSequenceID = "global"
@@ -170,6 +171,32 @@ type keyPackageDoc struct {
 	ClaimedAt             int64  `bson:"claimed_at"`
 }
 
+type capabilityDoc struct {
+	UserID                string             `bson:"user_id"`
+	DeviceID              string             `bson:"device_id"`
+	CapabilityVersion     int64              `bson:"capability_version"`
+	SdkVersion            string             `bson:"sdk_version"`
+	ProtocolVersion       string             `bson:"protocol_version"`
+	MinSecureVersion      string             `bson:"min_secure_version"`
+	MaxSecureVersion      string             `bson:"max_secure_version"`
+	CipherSuite           string             `bson:"cipher_suite"`
+	Capabilities          []int32            `bson:"capabilities"`
+	Options               []capabilityOption `bson:"options"`
+	Deprecated            bool               `bson:"deprecated"`
+	IssuedAt              int64              `bson:"issued_at"`
+	ExpiresAt             int64              `bson:"expires_at"`
+	KeyVersion            int64              `bson:"key_version"`
+	Signature             []byte             `bson:"signature"`
+	SignatureAlgorithm    int32              `bson:"signature_algorithm"`
+	SignatureInputVersion string             `bson:"signature_input_version"`
+	TenantID              string             `bson:"tenant_id"`
+	StoredAt              int64              `bson:"stored_at"`
+}
+
+type capabilityOption struct {
+	Name      string `bson:"name"`
+	Mandatory bool   `bson:"mandatory"`
+}
 type sequenceDoc struct {
 	ID  string `bson:"_id"`
 	Seq int64  `bson:"seq"`
@@ -190,6 +217,7 @@ type Mongo struct {
 	tokenBindings *mongo.Collection
 	loginRecords  *mongo.Collection
 	keyPackages   *mongo.Collection
+	capabilities  *mongo.Collection
 	sequences     *mongo.Collection
 }
 
@@ -210,6 +238,7 @@ func NewMongo(db *mongo.Database) (*Mongo, error) {
 		tokenBindings: db.Collection(tokenBindingCollectionName),
 		loginRecords:  db.Collection(loginRecordCollectionName),
 		keyPackages:   db.Collection(keyPackageCollectionName),
+		capabilities:  db.Collection(capabilityCollectionName),
 		sequences:     db.Collection(sequenceCollectionName),
 	}
 	ctx := context.Background()
@@ -301,6 +330,17 @@ func NewMongo(db *mongo.Database) (*Mongo, error) {
 				{Key: "claimed_by_operation_id", Value: 1},
 				{Key: "expires_at", Value: 1},
 			},
+		},
+	); err != nil {
+		return nil, err
+	}
+	if err := createIndexes(ctx, m.capabilities,
+		// One declaration per device. The unique index turns a concurrent
+		// first write into an atomic duplicate key instead of a
+		// read-then-write race.
+		mongo.IndexModel{
+			Keys:    bson.D{{Key: "user_id", Value: 1}, {Key: "device_id", Value: 1}},
+			Options: options.Index().SetUnique(true),
 		},
 	); err != nil {
 		return nil, err
@@ -1187,6 +1227,134 @@ func (m *Mongo) DeleteKeyPackages(ctx context.Context, userID, deviceID string) 
 		return wrapStoreError("delete key packages", err)
 	}
 	return nil
+}
+
+func capabilityToDoc(r *CapabilityRecord) capabilityDoc {
+	doc := capabilityDoc{
+		UserID:                r.UserID,
+		DeviceID:              r.DeviceID,
+		CapabilityVersion:     r.CapabilityVersion,
+		SdkVersion:            r.SdkVersion,
+		ProtocolVersion:       r.ProtocolVersion,
+		MinSecureVersion:      r.MinSecureVersion,
+		MaxSecureVersion:      r.MaxSecureVersion,
+		CipherSuite:           r.CipherSuite,
+		Capabilities:          append([]int32(nil), r.Capabilities...),
+		Deprecated:            r.Deprecated,
+		IssuedAt:              r.IssuedAt,
+		ExpiresAt:             r.ExpiresAt,
+		KeyVersion:            r.KeyVersion,
+		Signature:             append([]byte(nil), r.Signature...),
+		SignatureAlgorithm:    r.SignatureAlgorithm,
+		SignatureInputVersion: r.SignatureInputVersion,
+		TenantID:              r.TenantID,
+		StoredAt:              r.StoredAt,
+	}
+	for _, o := range r.Options {
+		doc.Options = append(doc.Options, capabilityOption{Name: o.Name, Mandatory: o.Mandatory})
+	}
+	return doc
+}
+
+func docToCapability(d *capabilityDoc) *CapabilityRecord {
+	r := &CapabilityRecord{
+		UserID:                d.UserID,
+		DeviceID:              d.DeviceID,
+		CapabilityVersion:     d.CapabilityVersion,
+		SdkVersion:            d.SdkVersion,
+		ProtocolVersion:       d.ProtocolVersion,
+		MinSecureVersion:      d.MinSecureVersion,
+		MaxSecureVersion:      d.MaxSecureVersion,
+		CipherSuite:           d.CipherSuite,
+		Capabilities:          append([]int32(nil), d.Capabilities...),
+		Deprecated:            d.Deprecated,
+		IssuedAt:              d.IssuedAt,
+		ExpiresAt:             d.ExpiresAt,
+		KeyVersion:            d.KeyVersion,
+		Signature:             append([]byte(nil), d.Signature...),
+		SignatureAlgorithm:    d.SignatureAlgorithm,
+		SignatureInputVersion: d.SignatureInputVersion,
+		TenantID:              d.TenantID,
+		StoredAt:              d.StoredAt,
+	}
+	for _, o := range d.Options {
+		r.Options = append(r.Options, CapabilityOption{Name: o.Name, Mandatory: o.Mandatory})
+	}
+	return r
+}
+
+// UpsertCapabilities stores the declaration only when it is strictly newer
+// than the stored one. The conditional update makes the monotonic rule an
+// atomic database operation instead of a read followed by a write, so two
+// server instances cannot both accept an older declaration.
+func (m *Mongo) UpsertCapabilities(ctx context.Context, r *CapabilityRecord) error {
+	filter := bson.M{
+		"user_id":   r.UserID,
+		"device_id": r.DeviceID,
+		"$or": []bson.M{
+			{"capability_version": bson.M{"$lt": r.CapabilityVersion}},
+			{"capability_version": bson.M{"$exists": false}},
+		},
+	}
+	update := bson.M{"$set": capabilityToDoc(r)}
+	for attempt := 0; attempt < 2; attempt++ {
+		err := mongoutil.UpdateOne(ctx, m.capabilities, filter, update, false, options.Update().SetUpsert(true))
+		if err == nil {
+			return nil
+		}
+		if !isDuplicateKeyError(err) {
+			return wrapStoreError("upsert capabilities", err)
+		}
+		existing, findErr := m.findCapabilityDoc(ctx, r.UserID, r.DeviceID)
+		if errors.Is(findErr, ErrNotFound) {
+			continue
+		}
+		if findErr != nil {
+			return findErr
+		}
+		if existing.CapabilityVersion >= r.CapabilityVersion {
+			return ErrConflict
+		}
+	}
+	return ErrConflict
+}
+
+func (m *Mongo) findCapabilityDoc(ctx context.Context, userID, deviceID string) (*capabilityDoc, error) {
+	doc, err := mongoutil.FindOne[*capabilityDoc](ctx, m.capabilities, bson.M{
+		"user_id":   userID,
+		"device_id": deviceID,
+	})
+	if err != nil {
+		if isNotFoundError(err) {
+			return nil, ErrNotFound
+		}
+		return nil, wrapStoreError("find capabilities", err)
+	}
+	return doc, nil
+}
+
+func (m *Mongo) GetCapabilities(ctx context.Context, userID, deviceID string) (*CapabilityRecord, error) {
+	doc, err := m.findCapabilityDoc(ctx, userID, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	return docToCapability(doc), nil
+}
+
+func (m *Mongo) ListCapabilities(ctx context.Context, userID string) ([]*CapabilityRecord, error) {
+	opt := options.Find().SetSort(bson.D{{Key: "device_id", Value: 1}})
+	docs, err := mongoutil.Find[*capabilityDoc](ctx, m.capabilities, bson.M{"user_id": userID}, opt)
+	if err != nil {
+		return nil, wrapStoreError("list capabilities", err)
+	}
+	if len(docs) == 0 {
+		return nil, nil
+	}
+	out := make([]*CapabilityRecord, 0, len(docs))
+	for _, doc := range docs {
+		out = append(out, docToCapability(doc))
+	}
+	return out, nil
 }
 
 // Close is a no-op: the Mongo store borrows a database handle owned by the

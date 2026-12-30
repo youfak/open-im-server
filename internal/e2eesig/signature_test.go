@@ -255,6 +255,8 @@ func goldenInputs(t *testing.T) map[string][]byte {
 	add(DomainKeyPackage, b, err)
 	b, err = KeyPackageFetchSigningInput(h, "device-1", "user-2", "device-2", "signal", "signal-v1", true, 1)
 	add(DomainKeyPackageFetch, b, err)
+	b, err = CapabilityReportSigningInput(h, "device-1", 1, 5, "sdk-1.2.3", "openim.e2ee.v1", "1.0.0", "2.0.0", "signal-v1", []int32{10, 2, 1}, []CapabilityOption{{Name: "beta", Mandatory: false}, {Name: "alpha", Mandatory: true}}, false)
+	add(DomainCapabilityReport, b, err)
 
 	return inputs
 }
@@ -333,6 +335,71 @@ func TestSigningInputBindsEveryHeaderField(t *testing.T) {
 		if got := hex.EncodeToString(build(mutate(base))); got == reference {
 			t.Fatalf("changing %s did not change the signing input", name)
 		}
+	}
+}
+
+func TestCapabilityReportSigningInputIsCanonical(t *testing.T) {
+	h := goldenHeader()
+	canonical, err := CapabilityReportSigningInput(
+		h, "device-1", 1, 5,
+		"sdk-1.2.3", "openim.e2ee.v1", "1.0.0", "2.0.0", "signal-v1",
+		[]int32{1, 2, 10},
+		[]CapabilityOption{{Name: "alpha", Mandatory: true}, {Name: "beta", Mandatory: false}},
+		false,
+	)
+	if err != nil {
+		t.Fatalf("canonical input: %v", err)
+	}
+	unordered, err := CapabilityReportSigningInput(
+		h, "device-1", 1, 5,
+		"sdk-1.2.3", "openim.e2ee.v1", "1.0.0", "2.0.0", "signal-v1",
+		[]int32{10, 2, 1},
+		[]CapabilityOption{{Name: "beta", Mandatory: false}, {Name: "alpha", Mandatory: true}},
+		false,
+	)
+	if err != nil {
+		t.Fatalf("unordered input: %v", err)
+	}
+	if hex.EncodeToString(canonical) != hex.EncodeToString(unordered) {
+		t.Fatal("capability report signing input must not depend on input order")
+	}
+
+	if _, err := CapabilityReportSigningInput(
+		h, "device-1", 1, 5,
+		"sdk-1.2.3", "openim.e2ee.v1", "1.0.0", "2.0.0", "signal-v1",
+		[]int32{1, 1}, nil, false,
+	); err == nil {
+		t.Fatal("duplicate capabilities must be refused")
+	}
+	if _, err := CapabilityReportSigningInput(
+		h, "device-1", 1, 5,
+		"sdk-1.2.3", "openim.e2ee.v1", "1.0.0", "2.0.0", "signal-v1",
+		nil, []CapabilityOption{{Name: "", Mandatory: true}}, false,
+	); err == nil {
+		t.Fatal("an empty option name must be refused")
+	}
+	if _, err := CapabilityReportSigningInput(
+		h, "device-1", 1, 5,
+		"sdk-1.2.3", "openim.e2ee.v1", "1.0.0", "2.0.0", "signal-v1",
+		nil, []CapabilityOption{{Name: "alpha", Mandatory: true}, {Name: "alpha", Mandatory: false}}, false,
+	); err == nil {
+		t.Fatal("duplicate option names must be refused")
+	}
+
+	// The capability version is part of the signed tail: a replay of an older
+	// declaration must not verify against a newer one.
+	newer, err := CapabilityReportSigningInput(
+		h, "device-1", 1, 6,
+		"sdk-1.2.3", "openim.e2ee.v1", "1.0.0", "2.0.0", "signal-v1",
+		[]int32{1, 2, 10},
+		[]CapabilityOption{{Name: "alpha", Mandatory: true}, {Name: "beta", Mandatory: false}},
+		false,
+	)
+	if err != nil {
+		t.Fatalf("newer input: %v", err)
+	}
+	if hex.EncodeToString(newer) == hex.EncodeToString(canonical) {
+		t.Fatal("capabilityVersion must be bound into the signing input")
 	}
 }
 
