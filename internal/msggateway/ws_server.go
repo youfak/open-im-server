@@ -359,10 +359,10 @@ func (ws *WsServer) multiTerminalLoginChecker(clientOK bool, oldClients []*Clien
 
 		for _, c := range oldClients {
 			if c.token == newClient.token {
-				log.ZDebug(newClient.ctx, "token is same, not kick",
+				log.ZDebug(newClient.ctx, "token is same, not kick", logsafe.Join([]any{
 					"userID", newClient.UserID,
 					"platformID", newClient.PlatformID,
-					"token", newClient.token)
+				}, logsafe.SecretFields("token", newClient.token))...)
 				continue
 			}
 
