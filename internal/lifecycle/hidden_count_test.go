@@ -102,6 +102,60 @@ func TestHiddenCountDoesNotDoubleCountOverlappingRecords(t *testing.T) {
 	}
 }
 
+// A range clipped on both ends plus a single record outside the range: only
+// sequences covered by some record are hidden. This mirrors the Mongo
+// integration case and pins the exact expectation without a database.
+func TestHiddenCountClipsRangeAndSingleWithoutOvercounting(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryStore()
+	for _, op := range []Operation{
+		clearForEveryone("op1", 1, 10),
+		forEveryone("op2", 5, 12),
+		forMe("op3", 20),
+	} {
+		if _, err := s.Append(ctx, op); err != nil {
+			t.Fatalf("append %s: %v", op.OperationID, err)
+		}
+	}
+	cases := []struct {
+		name    string
+		userID  string
+		from    int64
+		through int64
+		want    int64
+	}{
+		{name: "whole interval for the actor", userID: "u1", from: 1, through: 30, want: 12},
+		{name: "private deletion excluded for the other party", userID: "u2", from: 1, through: 30, want: 11},
+		{name: "clipped on both ends", userID: "u1", from: 8, through: 12, want: 4},
+		{name: "single covered by the range counts once", userID: "u1", from: 5, through: 5, want: 1},
+		{name: "gap between records stays visible", userID: "u1", from: 11, through: 11, want: 0},
+		{name: "single outside the range", userID: "u1", from: 12, through: 12, want: 1},
+		{name: "after the last record", userID: "u1", from: 13, through: 19, want: 0},
+		{name: "single inside the range", userID: "u1", from: 1, through: 10, want: 10},
+	}
+	for _, tc := range cases {
+		got, err := s.HiddenCount(ctx, "c1", tc.userID, tc.from, tc.through)
+		if err != nil {
+			t.Fatalf("%s: count: %v", tc.name, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: got %d want %d", tc.name, got, tc.want)
+		}
+	}
+	// The count must equal the size of the per-sequence hidden view.
+	seqs := make([]int64, 0, 5)
+	for seq := int64(8); seq <= 12; seq++ {
+		seqs = append(seqs, seq)
+	}
+	view, err := s.Hidden(ctx, "c1", "u1", seqs)
+	if err != nil {
+		t.Fatalf("hidden: %v", err)
+	}
+	if len(view) != 4 || !view[8] || !view[9] || !view[10] || !view[12] || view[11] {
+		t.Fatalf("8..12 must hide exactly 8, 9, 10 and 12, got %v", view)
+	}
+}
+
 func TestHiddenCountIsolatesConversationsAndAccounts(t *testing.T) {
 	ctx := context.Background()
 	s := NewMemoryStore()

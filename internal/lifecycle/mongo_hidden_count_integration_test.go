@@ -25,15 +25,20 @@ import (
 func TestMongoHiddenCountCountsSingleAndRangeRecordsOnce(t *testing.T) {
 	ctx := context.Background()
 	s := mongoStoreForTest(t)
+	memory := NewMemoryStore()
 
-	if _, err := s.Append(ctx, clearForEveryone("op1", 1, 10)); err != nil {
-		t.Fatalf("append: %v", err)
+	operationList := []Operation{
+		clearForEveryone("op1", 1, 10),
+		forEveryone("op2", 5, 12),
+		forMe("op3", 20),
 	}
-	if _, err := s.Append(ctx, forEveryone("op2", 5, 12)); err != nil {
-		t.Fatalf("append: %v", err)
-	}
-	if _, err := s.Append(ctx, forMe("op3", 20)); err != nil {
-		t.Fatalf("append: %v", err)
+	for _, op := range operationList {
+		if _, err := s.Append(ctx, op); err != nil {
+			t.Fatalf("append %s: %v", op.OperationID, err)
+		}
+		if _, err := memory.Append(ctx, op); err != nil {
+			t.Fatalf("memory append %s: %v", op.OperationID, err)
+		}
 	}
 
 	// The actor sees the union of 1..10, seq 12 and seq 20 in 1..30: 11 + 1 = 12.
@@ -52,13 +57,71 @@ func TestMongoHiddenCountCountsSingleAndRangeRecordsOnce(t *testing.T) {
 	if got != 11 {
 		t.Fatalf("a private deletion must not be counted for another account, got %d", got)
 	}
-	// Clipping to a narrower interval must match the range.
+	// Clipping to 8..12 hides 8, 9 and 10 from the range and 12 from the
+	// single record. Seq 11 is not covered by any record and stays visible,
+	// so the union is 4 distinct sequences, not the width of the interval.
 	got, err = s.HiddenCount(ctx, "c1", "u1", 8, 12)
 	if err != nil {
 		t.Fatalf("count: %v", err)
 	}
-	if got != 5 {
-		t.Fatalf("8..12 must count 5 hidden sequences, got %d", got)
+	if got != 4 {
+		t.Fatalf("8..12 must count the 4 hidden sequences 8, 9, 10 and 12 once each with seq 11 visible, got %d", got)
+	}
+	hidden, err := s.Hidden(ctx, "c1", "u1", []int64{8, 9, 10, 11, 12})
+	if err != nil {
+		t.Fatalf("hidden: %v", err)
+	}
+	for _, seq := range []int64{8, 9, 10, 12} {
+		if !hidden[seq] {
+			t.Fatalf("seq %d must be hidden for u1, got %v", seq, hidden)
+		}
+	}
+	if hidden[11] {
+		t.Fatalf("seq 11 is not covered by any record and must remain visible, got %v", hidden)
+	}
+	// Every interval must agree with the in-memory reference and with the
+	// per-sequence view, so a Mongo path that double counts an overlap or
+	// mis-clips a range cannot pass.
+	intervals := []struct {
+		from    int64
+		through int64
+	}{
+		{from: 1, through: 30},
+		{from: 1, through: 10},
+		{from: 1, through: 11},
+		{from: 5, through: 5},
+		{from: 8, through: 12},
+		{from: 11, through: 11},
+		{from: 12, through: 12},
+		{from: 13, through: 19},
+		{from: 20, through: 20},
+		{from: 21, through: 30},
+	}
+	for _, userID := range []string{"u1", "u2"} {
+		for _, iv := range intervals {
+			mongoCount, err := s.HiddenCount(ctx, "c1", userID, iv.from, iv.through)
+			if err != nil {
+				t.Fatalf("mongo count %s %d..%d: %v", userID, iv.from, iv.through, err)
+			}
+			memoryCount, err := memory.HiddenCount(ctx, "c1", userID, iv.from, iv.through)
+			if err != nil {
+				t.Fatalf("memory count %s %d..%d: %v", userID, iv.from, iv.through, err)
+			}
+			if mongoCount != memoryCount {
+				t.Fatalf("Mongo and memory must agree for %s %d..%d: mongo=%d memory=%d", userID, iv.from, iv.through, mongoCount, memoryCount)
+			}
+			seqs := make([]int64, 0, iv.through-iv.from+1)
+			for seq := iv.from; seq <= iv.through; seq++ {
+				seqs = append(seqs, seq)
+			}
+			view, err := s.Hidden(ctx, "c1", userID, seqs)
+			if err != nil {
+				t.Fatalf("hidden %s %d..%d: %v", userID, iv.from, iv.through, err)
+			}
+			if int64(len(view)) != mongoCount {
+				t.Fatalf("HiddenCount must equal the hidden set size for %s %d..%d: count=%d hidden=%v", userID, iv.from, iv.through, mongoCount, view)
+			}
+		}
 	}
 }
 
