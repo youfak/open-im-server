@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/openimsdk/protocol/group"
 	"github.com/openimsdk/protocol/msg"
 	"github.com/openimsdk/protocol/push"
 	"github.com/openimsdk/protocol/sdkws"
@@ -349,5 +350,131 @@ func TestHTTPExchangeFieldsDoesNotLeakSentinels(t *testing.T) {
 	}
 	if _, ok := m["header"]; ok {
 		t.Error("headers must never be logged")
+	}
+}
+
+func TestSecretFieldsReturnsPresenceOnly(t *testing.T) {
+	m := fieldMap(t, SecretFields("token", sentinelPush))
+	if len(m) != 1 {
+		t.Fatalf("SecretFields returned %d keys, want 1", len(m))
+	}
+	if got, want := m["tokenPresent"], true; got != want {
+		t.Errorf("tokenPresent = %v, want %v", got, want)
+	}
+
+	empty := fieldMap(t, SecretFields("token", ""))
+	if got, want := empty["tokenPresent"], false; got != want {
+		t.Errorf("empty tokenPresent = %v, want %v", got, want)
+	}
+
+	unnamed := fieldMap(t, SecretFields("", sentinelUser))
+	if got, want := unnamed["secretPresent"], true; got != want {
+		t.Errorf("unnamed secretPresent = %v, want %v", got, want)
+	}
+}
+
+func TestPushMessagesFieldsDoesNotLeakSentinels(t *testing.T) {
+	pushMessages := &sdkws.PushMessages{
+		Msgs: map[string]*sdkws.PullMsgs{
+			"si_send-1_recv-1": {Msgs: []*sdkws.MsgData{sentinelMsg("client-1"), sentinelMsg("client-2")}},
+		},
+		NotificationMsgs: map[string]*sdkws.PullMsgs{
+			"notification-1": {Msgs: []*sdkws.MsgData{sentinelMsg("client-3")}},
+		},
+	}
+
+	m := fieldMap(t, PushMessagesFields(pushMessages))
+
+	if got, want := m["conversationCount"], float64(2); got != want {
+		t.Errorf("conversationCount = %v, want %v", got, want)
+	}
+	ids, ok := m["conversationIDs"].([]any)
+	if !ok {
+		t.Fatalf("conversationIDs is not a list: %T", m["conversationIDs"])
+	}
+	if len(ids) != 2 || ids[0] != "notification-1" || ids[1] != "si_send-1_recv-1" {
+		t.Errorf("conversationIDs = %v, want sorted list of both conversations", ids)
+	}
+	if got, want := m["msgCount"], float64(3); got != want {
+		t.Errorf("msgCount = %v, want %v", got, want)
+	}
+	clientIDs, ok := m["clientMsgIDs"].([]any)
+	if !ok {
+		t.Fatalf("clientMsgIDs is not a list: %T", m["clientMsgIDs"])
+	}
+	if len(clientIDs) != 3 || clientIDs[0] != "client-3" || clientIDs[1] != "client-1" || clientIDs[2] != "client-2" {
+		t.Errorf("clientMsgIDs = %v, want conversation-grouped IDs", clientIDs)
+	}
+	if got, want := m["conversationIDsTruncated"], false; got != want {
+		t.Errorf("conversationIDsTruncated = %v, want %v", got, want)
+	}
+	if got, want := m["clientMsgIDsTruncated"], false; got != want {
+		t.Errorf("clientMsgIDsTruncated = %v, want %v", got, want)
+	}
+
+	nilFields := fieldMap(t, PushMessagesFields(nil))
+	if got := nilFields["msgCount"]; got != float64(0) {
+		t.Errorf("nil msgCount = %v, want 0", got)
+	}
+	if got := nilFields["conversationCount"]; got != float64(0) {
+		t.Errorf("nil conversationCount = %v, want 0", got)
+	}
+}
+
+func TestPushMessagesFieldsTruncatesClientMsgIDs(t *testing.T) {
+	msgs := make([]*sdkws.MsgData, 0, 60)
+	for i := 0; i < 60; i++ {
+		msgs = append(msgs, sentinelMsg(fmt.Sprintf("client-%02d", i)))
+	}
+	pushMessages := &sdkws.PushMessages{
+		Msgs: map[string]*sdkws.PullMsgs{
+			"si_send-1_recv-1": {Msgs: msgs},
+		},
+	}
+	m := fieldMap(t, PushMessagesFields(pushMessages))
+	if got, want := m["msgCount"], float64(60); got != want {
+		t.Errorf("msgCount = %v, want %v", got, want)
+	}
+	clientIDs, ok := m["clientMsgIDs"].([]any)
+	if !ok {
+		t.Fatalf("clientMsgIDs is not a list: %T", m["clientMsgIDs"])
+	}
+	if len(clientIDs) != MaxLoggedClientMsgIDs {
+		t.Errorf("len(clientMsgIDs) = %d, want %d", len(clientIDs), MaxLoggedClientMsgIDs)
+	}
+	if got, want := m["clientMsgIDsTruncated"], true; got != want {
+		t.Errorf("clientMsgIDsTruncated = %v, want %v", got, want)
+	}
+}
+
+func TestGroupApplicationResponseReqFieldsDoesNotLeakSentinels(t *testing.T) {
+	req := &group.GroupApplicationResponseReq{
+		GroupID:      "group-1",
+		FromUserID:   "user-1",
+		HandledMsg:   sentinelContent,
+		HandleResult: 1,
+	}
+
+	m := fieldMap(t, GroupApplicationResponseReqFields(req))
+
+	if got, want := m["reqType"], "*group.GroupApplicationResponseReq"; got != want {
+		t.Errorf("reqType = %v, want %v", got, want)
+	}
+	if got, want := m["groupID"], "group-1"; got != want {
+		t.Errorf("groupID = %v, want %v", got, want)
+	}
+	if got, want := m["fromUserID"], "user-1"; got != want {
+		t.Errorf("fromUserID = %v, want %v", got, want)
+	}
+	if got, want := m["handleResult"], float64(1); got != want {
+		t.Errorf("handleResult = %v, want %v", got, want)
+	}
+	if got, want := m["handledMsgBytes"], float64(len(sentinelContent)); got != want {
+		t.Errorf("handledMsgBytes = %v, want %v", got, want)
+	}
+
+	nilFields := fieldMap(t, GroupApplicationResponseReqFields(nil))
+	if got := nilFields["handledMsgBytes"]; got != float64(0) {
+		t.Errorf("nil handledMsgBytes = %v, want 0", got)
 	}
 }

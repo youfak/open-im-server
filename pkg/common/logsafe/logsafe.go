@@ -9,7 +9,7 @@
 // request payload. Every helper in this package therefore returns metadata
 // only; none of them formats, serializes or prints the object itself.
 //
-// The package depends only on protocol types (sdkws, msg, push) and the
+// The package depends only on protocol types (sdkws, msg, push, group) and the
 // protobuf runtime; it must never import an internal package.
 package logsafe
 
@@ -17,7 +17,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"sort"
 
+	"github.com/openimsdk/protocol/group"
 	"github.com/openimsdk/protocol/msg"
 	"github.com/openimsdk/protocol/push"
 	"github.com/openimsdk/protocol/sdkws"
@@ -216,4 +218,110 @@ func HTTPExchangeFields(rawURL string, input, output any, timeout int) []any {
 	fields = append(fields, ValueBytesFields("inputBytes", input)...)
 	fields = append(fields, ValueBytesFields("outputBytes", output)...)
 	return append(fields, "timeout", timeout)
+}
+
+// SecretFields returns a presence flag for a secret value such as a session
+// token or a credential. The value itself is never returned, not even in a
+// truncated, prefixed, suffixed or hashed form.
+//
+// SecretFields("token", "") returns {"tokenPresent", false}.
+func SecretFields(name, value string) []any {
+	if name == "" {
+		name = "secret"
+	}
+	return []any{name + "Present", value != ""}
+}
+
+// PushMessagesFields returns non-sensitive key/value pairs for a
+// sdkws.PushMessages payload: the conversation count and IDs (the ID list is
+// bounded by MaxLoggedClientMsgIDs), the total message count, the clientMsgID
+// list (bounded by MaxLoggedClientMsgIDs) and whether each list was
+// truncated. The messages, their content and their extensions are never
+// returned.
+func PushMessagesFields(m *sdkws.PushMessages) []any {
+	if m == nil {
+		return []any{
+			"conversationCount", 0,
+			"conversationIDs", []string{},
+			"conversationIDsTruncated", false,
+			"msgCount", 0,
+			"clientMsgIDs", []string{},
+			"clientMsgIDsTruncated", false,
+		}
+	}
+
+	keySet := make(map[string]struct{}, len(m.Msgs)+len(m.NotificationMsgs))
+	for id := range m.Msgs {
+		keySet[id] = struct{}{}
+	}
+	for id := range m.NotificationMsgs {
+		keySet[id] = struct{}{}
+	}
+	conversationIDs := make([]string, 0, len(keySet))
+	for id := range keySet {
+		conversationIDs = append(conversationIDs, id)
+	}
+	sort.Strings(conversationIDs)
+	conversationCount := len(conversationIDs)
+
+	msgCount := 0
+	clientMsgIDs := make([]string, 0)
+	clientMsgIDsTruncated := false
+	collect := func(pull *sdkws.PullMsgs) {
+		if pull == nil {
+			return
+		}
+		for _, md := range pull.Msgs {
+			msgCount++
+			if len(clientMsgIDs) >= MaxLoggedClientMsgIDs {
+				clientMsgIDsTruncated = true
+				continue
+			}
+			if md == nil {
+				clientMsgIDs = append(clientMsgIDs, "")
+				continue
+			}
+			clientMsgIDs = append(clientMsgIDs, md.ClientMsgID)
+		}
+	}
+	for _, id := range conversationIDs {
+		collect(m.Msgs[id])
+		collect(m.NotificationMsgs[id])
+	}
+
+	conversationIDsTruncated := conversationCount > MaxLoggedClientMsgIDs
+	if conversationIDsTruncated {
+		conversationIDs = conversationIDs[:MaxLoggedClientMsgIDs]
+	}
+	return []any{
+		"conversationCount", conversationCount,
+		"conversationIDs", conversationIDs,
+		"conversationIDsTruncated", conversationIDsTruncated,
+		"msgCount", msgCount,
+		"clientMsgIDs", clientMsgIDs,
+		"clientMsgIDsTruncated", clientMsgIDsTruncated,
+	}
+}
+
+// GroupApplicationResponseReqFields returns non-sensitive key/value pairs for
+// a group application response request: the request type name, the group ID,
+// the applicant user ID, the handle result enumeration and the byte length of
+// the handled message. The handled message text itself is never returned.
+func GroupApplicationResponseReqFields(req *group.GroupApplicationResponseReq) []any {
+	if req == nil {
+		return []any{
+			"reqType", "",
+			"groupID", "",
+			"fromUserID", "",
+			"handleResult", int32(0),
+			"handledMsgBytes", 0,
+		}
+	}
+	return []any{
+		"reqType", fmt.Sprintf("%T", req),
+		"groupID", req.GroupID,
+		"fromUserID", req.FromUserID,
+		"handleResult", req.HandleResult,
+		"handledMsgBytes", len(req.HandledMsg),
+	}
 }
