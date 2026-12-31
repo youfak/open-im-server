@@ -129,3 +129,40 @@ func TestTaskIndexHasNoDeletionMethod(t *testing.T) {
 		t.Fatalf("TaskIndex methods = %v, want %v", got, want)
 	}
 }
+
+func TestGoverningReaderHasNoWriteMethod(t *testing.T) {
+	// Resolving the governing version is still a read: the surface the message
+	// service holds must not gain a write method.
+	got := methodNames(reflect.TypeOf((*GoverningReader)(nil)).Elem())
+	want := []string{"Get", "Governing", "Version"}
+	if !equalNames(got, want) {
+		t.Fatalf("GoverningReader methods = %v, want %v", got, want)
+	}
+}
+
+func TestGoverningReadOnlyViewHasNoWriteMethod(t *testing.T) {
+	got := methodNames(reflect.TypeOf(governingReadOnly{}))
+	want := []string{"Get", "Governing", "Version"}
+	if !equalNames(got, want) {
+		t.Fatalf("governing read-only view methods = %v, want %v", got, want)
+	}
+}
+
+func TestMongoReadOnlyViewHasNoWriteMethod(t *testing.T) {
+	got := methodNames(reflect.TypeOf(mongoReadOnly{}))
+	want := []string{"Get", "Governing", "Version"}
+	if !equalNames(got, want) {
+		t.Fatalf("mongo read-only view methods = %v, want %v", got, want)
+	}
+}
+
+func TestRecordStoreHasNoDeletionMethod(t *testing.T) {
+	// The record store holds the authoritative deadline of a message. It may
+	// store and read records and page them for a rebuild; it must never delete
+	// a message or a record on its own.
+	got := methodNames(reflect.TypeOf((*RecordStore)(nil)).Elem())
+	want := []string{"GetBySeqs", "Put", "ScanExpiries"}
+	if !equalNames(got, want) {
+		t.Fatalf("RecordStore methods = %v, want %v", got, want)
+	}
+}

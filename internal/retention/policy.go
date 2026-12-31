@@ -35,11 +35,18 @@
 //   - the expiry task index is managed by the message service and is
 //     rebuildable from the authoritative message expiry records.
 //
-// Scope of this slice (P0-4 slice 2a): the rules, the authoritative model and
-// tested in-memory reference implementations. Nothing is wired: no production
-// store, no conversation RPC change, no send path, no scheduler, no read path
-// filtering and no audit persistence exist yet, so no caller may treat this
-// package as an active expiry mechanism.
+// Scope of this slice (P0-4 slice 2b-1): the rules, the authoritative model,
+// the in-memory reference implementations the rules are asserted against, and
+// the production Mongo persistence of the policy, of the authoritative
+// message expiry records and of the rebuildable expiry task index. The
+// message expiry record store has no in-memory reference implementation: its
+// rules are asserted directly, and its Mongo implementation is only exercised
+// when a real instance is configured. Nothing is wired: no conversation RPC
+// creates or modifies a policy, no persistence path records a deadline, no
+// scheduler runs, no read path filters by deadline and no audit persistence
+// exists, so no caller may treat this package as an active expiry mechanism.
+// Because no production writer of a policy exists yet, every conversation has
+// no policy, which means no message can receive a deadline.
 package retention
 
 import (

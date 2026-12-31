@@ -83,7 +83,9 @@ func (t Task) validate() error {
 // actually carry.
 type ExpirySource interface {
 	// ScanExpiries returns one page of records and the cursor of the next page.
-	// An empty next cursor ends the scan.
+	// An empty next cursor ends the scan. A full page always reports a next
+	// cursor, so the last page of a scan may be empty: a caller must stop on
+	// an empty cursor, never on an empty page.
 	ScanExpiries(ctx context.Context, cursor string, limit int) (records []Expiry, nextCursor string, err error)
 }
 
@@ -92,7 +94,9 @@ type ExpirySource interface {
 // Rules:
 //   - Add is idempotent: a task whose identifier already exists with
 //     identical fields is a no-op, and one with different fields is refused
-//     with ErrTaskConflict; a refused batch writes nothing at all;
+//     with ErrTaskConflict; a refused batch is detected before anything is
+//     written, but a concurrent writer can still make part of a refused
+//     batch land, so a caller must never blindly retry a refused batch;
 //   - Due returns only tasks whose authoritative deadline has passed, ordered
 //     by deadline then identifier, so a run is reproducible;
 //   - Complete removes finished tasks and is idempotent;
@@ -197,44 +201,16 @@ func (i *MemoryTaskIndex) Complete(_ context.Context, taskIDs []string) error {
 	return nil
 }
 
-// Rebuild implements TaskIndex.
+// Rebuild implements TaskIndex. The paging rules live in rebuildFrom, which
+// every index implementation shares so they cannot drift apart.
 func (i *MemoryTaskIndex) Rebuild(ctx context.Context, src ExpirySource) (int, error) {
-	if src == nil {
-		return 0, ErrInvalidArgument
-	}
-	added := 0
-	cursor := ""
-	for {
-		records, next, err := src.ScanExpiries(ctx, cursor, rebuildPageLimit)
-		if err != nil {
+	return rebuildFrom(ctx, src, func(ctx context.Context, tasks []Task) (int, error) {
+		before := i.size()
+		if err := i.Add(ctx, tasks); err != nil {
 			return 0, err
 		}
-		tasks := make([]Task, 0, len(records))
-		for _, e := range records {
-			t, err := NewTask(e)
-			if err != nil {
-				// An uninterpretable record aborts the rebuild: indexing a guess
-				// would create a deletion task nobody authorized.
-				return 0, ErrUnreadableRecord
-			}
-			tasks = append(tasks, t)
-		}
-		if len(tasks) > 0 {
-			before := i.size()
-			if err := i.Add(ctx, tasks); err != nil {
-				return 0, err
-			}
-			added += i.size() - before
-		}
-		if next == "" {
-			return added, nil
-		}
-		if next == cursor {
-			// A source that does not advance would loop forever.
-			return 0, ErrUnreadableRecord
-		}
-		cursor = next
-	}
+		return i.size() - before, nil
+	})
 }
 
 // size reports how many tasks the index holds.

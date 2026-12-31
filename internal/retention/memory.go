@@ -47,7 +47,7 @@ func (s *MemoryStore) Get(_ context.Context, conversationID string) (Policy, err
 	if !ok {
 		return Policy{}, ErrNotFound
 	}
-	return p, nil
+	return readable(conversationID, p)
 }
 
 // Version implements Reader. It returns zero with a nil error when the
@@ -61,6 +61,9 @@ func (s *MemoryStore) Version(_ context.Context, conversationID string) (int64, 
 	p, ok := s.current[conversationID]
 	if !ok {
 		return 0, nil
+	}
+	if _, err := readable(conversationID, p); err != nil {
+		return 0, err
 	}
 	return p.PolicyVersion, nil
 }
@@ -146,4 +149,44 @@ func (r readOnly) Get(ctx context.Context, conversationID string) (Policy, error
 // Version implements Reader.
 func (r readOnly) Version(ctx context.Context, conversationID string) (int64, error) {
 	return r.inner.Version(ctx, conversationID)
+}
+
+// Governing implements GoverningReader: it resolves the version that
+// governs one sequence from the stored version history.
+func (s *MemoryStore) Governing(_ context.Context, conversationID string, seq int64) (Policy, error) {
+	if conversationID == "" || seq <= 0 {
+		return Policy{}, ErrInvalidArgument
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, found := governingVersion(s.history[conversationID], seq)
+	return resolveGoverning(conversationID, seq, p, found)
+}
+
+// governingReadOnly is the restricted view handed to the message service
+// when it must resolve the governing version of a sequence. It has no write
+// method, so holding it cannot modify a conversation policy.
+type governingReadOnly struct {
+	inner *MemoryStore
+}
+
+// GoverningReadOnly returns the restricted read-only view that can also
+// resolve the governing version of a sequence.
+func (s *MemoryStore) GoverningReadOnly() GoverningReader {
+	return governingReadOnly{inner: s}
+}
+
+// Get implements Reader.
+func (r governingReadOnly) Get(ctx context.Context, conversationID string) (Policy, error) {
+	return r.inner.Get(ctx, conversationID)
+}
+
+// Version implements Reader.
+func (r governingReadOnly) Version(ctx context.Context, conversationID string) (int64, error) {
+	return r.inner.Version(ctx, conversationID)
+}
+
+// Governing implements GoverningReader.
+func (r governingReadOnly) Governing(ctx context.Context, conversationID string, seq int64) (Policy, error) {
+	return r.inner.Governing(ctx, conversationID, seq)
 }
