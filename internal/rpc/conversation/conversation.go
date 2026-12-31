@@ -696,11 +696,33 @@ func (c *conversationServer) GetConversationNotReceiveMessageUserIDs(ctx context
 }
 
 func (c *conversationServer) UpdateConversation(ctx context.Context, req *pbconversation.UpdateConversationReq) (*pbconversation.UpdateConversationResp, error) {
+	// minSeq and maxSeq are the server authoritative visibility watermarks of a
+	// conversation. They may only be derived by the server, from an authorized
+	// operation and its tombstone, through the controlled watermark module. This
+	// generic entry must never write them, not even for an administrator, and
+	// dropping the fields silently would hide the attempt from the caller, so a
+	// request that carries them is refused outright.
+	if req.MinSeq != nil || req.MaxSeq != nil {
+		return nil, errs.ErrArgs.WrapMsg("minSeq and maxSeq are server authoritative and cannot be set through UpdateConversation")
+	}
 	for _, userID := range req.UserIDs {
 		if err := authverify.CheckAccess(ctx, userID); err != nil {
 			return nil, err
 		}
 	}
+	if m := updateConversationFields(req); len(m) > 0 {
+		if err := c.conversationDatabase.UpdateUsersConversationField(ctx, req.UserIDs, req.ConversationID, m); err != nil {
+			return nil, err
+		}
+	}
+	return &pbconversation.UpdateConversationResp{}, nil
+}
+
+// updateConversationFields maps a request onto the conversation document
+// fields this entry may write. min_seq and max_seq are deliberately absent:
+// the visibility watermarks are server authoritative, so this builder must
+// never take them from a request, whatever the caller sends.
+func updateConversationFields(req *pbconversation.UpdateConversationReq) map[string]any {
 	m := make(map[string]any)
 	if req.RecvMsgOpt != nil {
 		m["recv_msg_opt"] = req.RecvMsgOpt.Value
@@ -729,21 +751,10 @@ func (c *conversationServer) UpdateConversation(ctx context.Context, req *pbconv
 	if req.IsPrivateChat != nil {
 		m["is_private_chat"] = req.IsPrivateChat.Value
 	}
-	if req.MinSeq != nil {
-		m["min_seq"] = req.MinSeq.Value
-	}
-	if req.MaxSeq != nil {
-		m["max_seq"] = req.MaxSeq.Value
-	}
 	if req.LatestMsgDestructTime != nil {
 		m["latest_msg_destruct_time"] = time.UnixMilli(req.LatestMsgDestructTime.Value)
 	}
-	if len(m) > 0 {
-		if err := c.conversationDatabase.UpdateUsersConversationField(ctx, req.UserIDs, req.ConversationID, m); err != nil {
-			return nil, err
-		}
-	}
-	return &pbconversation.UpdateConversationResp{}, nil
+	return m
 }
 
 func (c *conversationServer) GetOwnerConversation(ctx context.Context, req *pbconversation.GetOwnerConversationReq) (*pbconversation.GetOwnerConversationResp, error) {

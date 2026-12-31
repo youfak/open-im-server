@@ -59,6 +59,7 @@ var forbiddenMethodSuffixes = []string{
 	"/SetUserConversationMinSeq",
 	"/SetConversationMaxSeq",
 	"/SetConversationMinSeq",
+	"/SetConversation",
 	"/UpdateConversation",
 	"/ClearUserConversationMsg",
 	"/ClearConversationsMsg",

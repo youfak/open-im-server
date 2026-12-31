@@ -200,6 +200,7 @@ func TestForbiddenMethodsCannotBeReached(t *testing.T) {
 		"/openim.conversation.conversation/SetUserConversationMinSeq",
 		"/openim.conversation.conversation/SetConversationMaxSeq",
 		"/openim.conversation.conversation/SetConversationMinSeq",
+		"/openim.conversation.conversation/SetConversation",
 		"/openim.conversation.conversation/UpdateConversation",
 		"/openim.msg.msg/ClearUserConversationMsg",
 		"/openim.msg.msg/ClearConversationsMsg",
@@ -224,6 +225,7 @@ func TestForbiddenMethodsCannotBeReached(t *testing.T) {
 		testMethodB,
 		"/openim.msggateway.msgGateway/KickUserOffline",
 		"/openim.msggateway.msgGateway/MultiTerminalLoginCheck",
+		"/openim.conversation.conversation/SetConversations",
 	}
 	for _, method := range allowed {
 		if IsForbiddenMethod(method) {
