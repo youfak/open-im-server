@@ -30,22 +30,36 @@ func TestDeleteForMeNeedsNoSenderCheck(t *testing.T) {
 	}
 }
 
-func TestDeleteForEveryoneInSingleChatRequiresTheSender(t *testing.T) {
+// KI-118 correction (maintainer decision 2026-12-31, ADR 0021 §12.2): the
+// earlier policy required the caller to be the sender of every target in a
+// single chat. That conflicted with the decision that either actual party may
+// delete messages sent by both sides with no send-time limit, so the single
+// chat branch now relies on the verified participant check instead of a sender
+// check. The legacy AuthorizeDelete entry sets ParticipantVerified because its
+// caller already verified conversation ownership; the fail-closed participant
+// check is covered through the unified Request entry in authorize_test.go.
+func TestDeleteForEveryoneInSingleChatAllowsEitherParty(t *testing.T) {
 	if d := AuthorizeDelete(ScopeForEveryone, "u1", ConversationSingle, GroupRoleUnknown,
 		[]Target{target(1, "u1"), target(2, "u1")}); !d.Allowed {
 		t.Fatalf("deleting one's own messages must be allowed, got %+v", d)
 	}
-	d := AuthorizeDelete(ScopeForEveryone, "u1", ConversationSingle, GroupRoleUnknown,
-		[]Target{target(1, "u1"), target(2, "u2")})
-	if d.Allowed || d.Reason != AuthzNotSender || d.DeniedSeq != 2 {
-		t.Fatalf("deleting the other party's message must be refused, got %+v", d)
+	// KI-118: deleting the other party's message must be allowed as well,
+	// including a batch that contains messages from both sides.
+	if d := AuthorizeDelete(ScopeForEveryone, "u1", ConversationSingle, GroupRoleUnknown,
+		[]Target{target(1, "u1"), target(2, "u2")}); !d.Allowed {
+		t.Fatalf("deleting the other party's message in a single chat must be allowed (KI-118), got %+v", d)
 	}
-	// The whole batch is refused: a partially applied both-sides deletion
-	// cannot be undone by the caller.
-	d = AuthorizeDelete(ScopeForEveryone, "u1", ConversationSingle, GroupRoleOwner,
-		[]Target{target(1, "u2")})
-	if d.Allowed {
-		t.Fatalf("a group role must not grant anything in a single chat, got %+v", d)
+	if d := AuthorizeDelete(ScopeForEveryone, "u1", ConversationSingle, GroupRoleUnknown,
+		[]Target{target(1, "u2")}); !d.Allowed {
+		t.Fatalf("deleting a message sent by the other party must be allowed (KI-118), got %+v", d)
+	}
+	// A group role must not change a single chat decision: it grants nothing
+	// there and the caller is already a verified participant.
+	for _, role := range []GroupRole{GroupRoleOwner, GroupRoleAdmin, GroupRoleMember, GroupRoleUnknown} {
+		if d := AuthorizeDelete(ScopeForEveryone, "u1", ConversationSingle, role,
+			[]Target{target(1, "u2")}); !d.Allowed {
+			t.Fatalf("a group role %v must not change a single chat decision, got %+v", role, d)
+		}
 	}
 }
 
