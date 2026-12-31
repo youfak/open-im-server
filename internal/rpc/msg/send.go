@@ -103,7 +103,15 @@ func (m *msgServer) sendMsgGroupChat(ctx context.Context, req *pbmsg.SendMsgReq,
 
 func (m *msgServer) setConversationAtInfo(nctx context.Context, msg *sdkws.MsgData) {
 
-	log.ZDebug(nctx, "setConversationAtInfo", "msg", msg)
+	// Do not log msg: MsgData carries Content and E2EeEnvelope. Only expose
+	// non-sensitive routing metadata here.
+	log.ZDebug(nctx, "setConversationAtInfo",
+		"serverMsgID", msg.ServerMsgID,
+		"clientMsgID", msg.ClientMsgID,
+		"sessionType", msg.SessionType,
+		"groupID", msg.GroupID,
+		"sendID", msg.SendID,
+	)
 
 	defer func() {
 		if r := recover(); r != nil {

@@ -17,11 +17,9 @@ package msg
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 
 	"github.com/openimsdk/open-im-server/v3/pkg/apistruct"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/webhook"
-	"github.com/openimsdk/tools/errs"
 
 	cbapi "github.com/openimsdk/open-im-server/v3/pkg/callbackstruct"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
@@ -29,7 +27,6 @@ import (
 	pbchat "github.com/openimsdk/protocol/msg"
 	"github.com/openimsdk/protocol/sdkws"
 	"github.com/openimsdk/tools/mcontext"
-	"github.com/openimsdk/tools/utils/datautil"
 	"github.com/openimsdk/tools/utils/stringutil"
 	"google.golang.org/protobuf/proto"
 )
@@ -154,32 +151,24 @@ func (m *msgServer) webhookBeforeMsgModify(ctx context.Context, before *config.B
 		if err := m.webhookClient.SyncPost(ctx, cbReq.GetCallbackCommand(), cbReq, resp, before); err != nil {
 			return err
 		}
+		// A BeforeMsgModify webhook may only rewrite whitelisted fields
+		// (DEC-39). If it touches any protected field the whole modification
+		// is discarded: no whitelisted field is applied either, the message
+		// continues with its pre-webhook values, and resp.Modify is not set.
+		// The rejection is recorded as a redacted log-level audit entry; this
+		// repository has no persistent audit store.
+		if rejected := protectedMsgModifyFields(resp); len(rejected) > 0 {
+			logMsgModifyProtectedFieldAudit(ctx, msgModifyAuditRecord{
+				RejectedFields: rejected,
+				OperationID:    mcontext.GetOperationID(ctx),
+				SessionType:    msg.MsgData.SessionType,
+			})
+			return nil
+		}
 		if beforeMsgData != nil {
 			*beforeMsgData = proto.Clone(msg.MsgData).(*sdkws.MsgData)
 		}
-		if resp.Content != nil {
-			msg.MsgData.Content = []byte(*resp.Content)
-			if err := json.Unmarshal(msg.MsgData.Content, &struct{}{}); err != nil {
-				return errs.ErrArgs.WrapMsg("webhook msg modify content is not json", "content", string(msg.MsgData.Content))
-			}
-		}
-		datautil.NotNilReplace(msg.MsgData.OfflinePushInfo, resp.OfflinePushInfo)
-		datautil.NotNilReplace(&msg.MsgData.RecvID, resp.RecvID)
-		datautil.NotNilReplace(&msg.MsgData.GroupID, resp.GroupID)
-		datautil.NotNilReplace(&msg.MsgData.ClientMsgID, resp.ClientMsgID)
-		datautil.NotNilReplace(&msg.MsgData.ServerMsgID, resp.ServerMsgID)
-		datautil.NotNilReplace(&msg.MsgData.SenderPlatformID, resp.SenderPlatformID)
-		datautil.NotNilReplace(&msg.MsgData.SenderNickname, resp.SenderNickname)
-		datautil.NotNilReplace(&msg.MsgData.SenderFaceURL, resp.SenderFaceURL)
-		datautil.NotNilReplace(&msg.MsgData.SessionType, resp.SessionType)
-		datautil.NotNilReplace(&msg.MsgData.MsgFrom, resp.MsgFrom)
-		datautil.NotNilReplace(&msg.MsgData.ContentType, resp.ContentType)
-		datautil.NotNilReplace(&msg.MsgData.Status, resp.Status)
-		datautil.NotNilReplace(&msg.MsgData.Options, resp.Options)
-		datautil.NotNilReplace(&msg.MsgData.AtUserIDList, resp.AtUserIDList)
-		datautil.NotNilReplace(&msg.MsgData.AttachedInfo, resp.AttachedInfo)
-		datautil.NotNilReplace(&msg.MsgData.Ex, resp.Ex)
-		return nil
+		return applyAllowedMsgModify(msg.MsgData, resp)
 	})
 }
 
