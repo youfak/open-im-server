@@ -74,6 +74,44 @@ type quoteContent struct {
 	MessageEntityList json.RawMessage `json:"messageEntityList,omitempty"`
 }
 
+// quoteTombstones is the deletion evidence the quote filter consults.
+//
+// A message a tombstone removed must not stay readable through the copy every
+// quote of it embeds, so the filter asks the ledger instead of trusting the
+// stored message. Hidden answers what is removed from one user view, and
+// HiddenForEveryone answers what is removed from every account, for a caller
+// that has no user view of its own.
+type quoteTombstones interface {
+	Hidden(ctx context.Context, conversationID string, userID string, seqs []int64) (map[int64]bool, error)
+	HiddenForEveryone(ctx context.Context, conversationID string, seqs []int64) (map[int64]bool, error)
+}
+
+// quotedMessageHidden reports whether the deletion evidence removes the quoted
+// message from the view the caller reads with.
+//
+// A caller without a user view of its own must not decide another account's
+// private deletion, so it asks what is deleted for everybody instead. Every
+// failure is returned: a quoted message that cannot be checked must never be
+// served with its original content.
+func (db *commonMsgDatabase) quotedMessageHidden(ctx context.Context, userID, conversationID string, seq int64) (bool, error) {
+	if db.tombstones == nil {
+		return false, errs.ErrInternalServer.WrapMsg("deletion evidence is not available")
+	}
+	var (
+		hidden map[int64]bool
+		err    error
+	)
+	if userID == "" {
+		hidden, err = db.tombstones.HiddenForEveryone(ctx, conversationID, []int64{seq})
+	} else {
+		hidden, err = db.tombstones.Hidden(ctx, conversationID, userID, []int64{seq})
+	}
+	if err != nil {
+		return false, errs.WrapMsg(err, "deletion evidence could not be read")
+	}
+	return hidden[seq], nil
+}
+
 // msgInfoAt returns the message stored at index of a message document.
 func msgInfoAt(doc *model.MsgDocModel, index int64) *model.MsgInfoModel {
 	if doc == nil || index < 0 || index >= int64(len(doc.Msg)) {
@@ -118,6 +156,10 @@ func parseQuote(msg *model.MsgInfoModel) (*quoteContent, error) {
 // The quoted message is read through the storage layer, which already
 // rewrites a revoked message into a revocation notification.
 //
+// The deletion evidence decides whether the quoted message is still visible:
+// a message a tombstone removed is never embedded, and a failure to read that
+// evidence refuses the whole read.
+//
 // A quoted message that cannot be checked is blanked instead of being served
 // with its original content, and a failure to read or to rewrite refuses the
 // whole read: no path may fall back to the embedded original.
@@ -132,9 +174,9 @@ func (db *commonMsgDatabase) applyQuoteFilter(ctx context.Context, userID, conve
 // rewriteQuote decides what the embedded quoted message may carry and writes
 // the result back.
 //
-// An error means the quoted message could not be read or the content could
-// not be rewritten; the caller decides whether to refuse the read or to blank
-// the embedded copy. cache may be nil.
+// An error means the quoted message could not be read, its deletion state
+// could not be read or the content could not be rewritten; the caller decides
+// whether to refuse the read or to blank the embedded copy. cache may be nil.
 func (db *commonMsgDatabase) rewriteQuote(ctx context.Context, cache map[int64][]*model.MsgInfoModel, userID, conversationID string, msg *model.MsgInfoModel, content *quoteContent) error {
 	quoted := content.QuoteMessage
 	if quoted == nil {
@@ -149,34 +191,45 @@ func (db *commonMsgDatabase) rewriteQuote(ctx context.Context, cache map[int64][
 	// of the original content.
 	hide := quoted.ContentType != constant.MsgRevokeNotification
 	if quoted.Seq > 0 && conversationID != "" {
-		msgs, ok := cachedQuotedMessages(cache, quoted.Seq)
-		if !ok {
-			looked, err := db.msgDocDatabase.GetMsgBySeqIndexIn1Doc(ctx, userID, db.msgTable.GetDocID(conversationID, quoted.Seq), []int64{quoted.Seq})
-			if err != nil {
-				return err
-			}
-			msgs = looked
-			if cache != nil {
-				cache[quoted.Seq] = looked
-			}
+		hidden, err := db.quotedMessageHidden(ctx, userID, conversationID, quoted.Seq)
+		if err != nil {
+			return err
 		}
-		if stored := quotedMessageOf(msgs, quoted.Seq); stored != nil {
-			switch {
-			case stored.Seq != quoted.Seq:
-			case quoted.ClientMsgID != "" && stored.ClientMsgID != quoted.ClientMsgID:
-			case stored.ContentType == constant.MsgRevokeNotification:
-				// The storage layer already replaced the content with the
-				// revocation notification: embed that instead of the original.
-				quoted.ContentType = constant.MsgRevokeNotification
-				quoted.Content = stored.Content
-				hide = false
-				changed = true
-			case stored.Status == constant.MsgDeleted || stored.Status == constant.MsgStatusHasDeleted:
-			case stored.ContentType == 0 && stored.Content == "":
-				// The storage layer answers a missing message with a placeholder.
-			default:
-				// The quoted message is still visible.
-				hide = false
+		if hidden {
+			// The deletion evidence decides: a removed message is never readable
+			// through a quote, not even as a revocation notification, so the
+			// stored message is not consulted at all.
+			hide = true
+		} else {
+			msgs, ok := cachedQuotedMessages(cache, quoted.Seq)
+			if !ok {
+				looked, err := db.msgDocDatabase.GetMsgBySeqIndexIn1Doc(ctx, userID, db.msgTable.GetDocID(conversationID, quoted.Seq), []int64{quoted.Seq})
+				if err != nil {
+					return err
+				}
+				msgs = looked
+				if cache != nil {
+					cache[quoted.Seq] = looked
+				}
+			}
+			if stored := quotedMessageOf(msgs, quoted.Seq); stored != nil {
+				switch {
+				case stored.Seq != quoted.Seq:
+				case quoted.ClientMsgID != "" && stored.ClientMsgID != quoted.ClientMsgID:
+				case stored.ContentType == constant.MsgRevokeNotification:
+					// The storage layer already replaced the content with the
+					// revocation notification: embed that instead of the original.
+					quoted.ContentType = constant.MsgRevokeNotification
+					quoted.Content = stored.Content
+					hide = false
+					changed = true
+				case stored.Status == constant.MsgDeleted || stored.Status == constant.MsgStatusHasDeleted:
+				case stored.ContentType == 0 && stored.Content == "":
+					// The storage layer answers a missing message with a placeholder.
+				default:
+					// The quoted message is still visible.
+					hide = false
+				}
 			}
 		}
 	}
@@ -221,9 +274,10 @@ func quotedMessageOf(msgs []*model.MsgInfoModel, seq int64) *model.MsgDataModel 
 // filterQuote is the quote handler of the main read paths.
 //
 // It never fails the read it belongs to, and it never leaves the embedded
-// original content of an unreadable quoted message in place: a quote whose
+// original content of an unchecked quoted message in place: a quote whose
 // content cannot be parsed is blanked as a whole, and a quote whose quoted
-// message cannot be read keeps its own text but loses the embedded copy.
+// message or deletion state cannot be read keeps its own text but loses the
+// embedded copy.
 func (db *commonMsgDatabase) filterQuote(ctx context.Context, cache map[int64][]*model.MsgInfoModel, userID, conversationID string, msg *model.MsgInfoModel) {
 	content, err := parseQuote(msg)
 	if err != nil {

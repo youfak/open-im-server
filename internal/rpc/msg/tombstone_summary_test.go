@@ -33,9 +33,14 @@ type stubSummaryDatabase struct {
 	// earlier answers the lookback the summary recomputation performs.
 	earlier map[int64]*sdkws.MsgData
 	err     error
+	// seen records the view the summary was read with.
+	seen *string
 }
 
-func (s stubSummaryDatabase) FindOneByDocIDs(context.Context, []string, map[string]int64) (map[string]*sdkws.MsgData, error) {
+func (s stubSummaryDatabase) FindOneByDocIDs(_ context.Context, userID string, _ []string, _ map[string]int64) (map[string]*sdkws.MsgData, error) {
+	if s.seen != nil {
+		*s.seen = userID
+	}
 	if s.err != nil {
 		return nil, s.err
 	}
@@ -203,5 +208,23 @@ func TestGetMsgByConversationIDsUsesTheAuthoritativeSequence(t *testing.T) {
 	}
 	if _, ok := resp.MsgDatas["c1"]; ok {
 		t.Fatalf("a stale stored sequence must not make a deleted summary visible, got %+v", resp.MsgDatas)
+	}
+}
+
+// The summary embeds quotes, so it must be read with the requesting user's
+// view: a message that user deleted for themselves must not stay readable
+// through the copy a quote of it embeds.
+func TestGetMsgByConversationIDsReadsTheSummaryWithTheRequestingUsersView(t *testing.T) {
+	ctx := context.Background()
+	var seen string
+	server := summaryServer(lifecycle.NewMemoryStore(), stubSummaryDatabase{
+		msgs: map[string]*sdkws.MsgData{"c1": msgData(5)},
+		seen: &seen,
+	})
+	if _, err := server.GetMsgByConversationIDs(ctx, &pbmsg.GetMsgByConversationIDsReq{UserID: "u1"}); err != nil {
+		t.Fatalf("summary: %v", err)
+	}
+	if seen != "u1" {
+		t.Fatalf("the summary was read with view %q, want the requesting user", seen)
 	}
 }

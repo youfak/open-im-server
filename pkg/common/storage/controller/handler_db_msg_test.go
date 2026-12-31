@@ -73,6 +73,7 @@ func TestHandlerDBMsgBlanksAnUnreadableQuote(t *testing.T) {
 			db := &commonMsgDatabase{
 				msgDocDatabase: &stubQuoteDocDatabase{msgs: c.msgs, err: c.err},
 				msgTable:       model.MsgDocModel{},
+				tombstones:     &stubQuoteTombstones{},
 			}
 			msg := quoteInfoModel(quotedMessage(12))
 			db.handlerDBMsg(ctx, nil, "u1", "si_u1_u2", msg)
@@ -118,7 +119,7 @@ func TestHandlerDBMsgKeepsAnAlreadyRevokedQuote(t *testing.T) {
 func TestHandlerDBMsgReadsAQuotedMessageOnce(t *testing.T) {
 	ctx := context.Background()
 	stub := &stubQuoteDocDatabase{msgs: map[int64]*model.MsgInfoModel{12: visibleQuoted()}}
-	db := &commonMsgDatabase{msgDocDatabase: stub, msgTable: model.MsgDocModel{}}
+	db := &commonMsgDatabase{msgDocDatabase: stub, msgTable: model.MsgDocModel{}, tombstones: &stubQuoteTombstones{}}
 	cache := make(map[int64][]*model.MsgInfoModel)
 	db.handlerDBMsg(ctx, cache, "u1", "si_u1_u2", quoteInfoModel(quotedMessage(12)))
 	db.handlerDBMsg(ctx, cache, "u1", "si_u1_u2", quoteInfoModel(quotedMessage(12)))

@@ -60,7 +60,10 @@ func (m *msgServer) GetMsgByConversationIDs(ctx context.Context, req *pbmsg.GetM
 	if m.tombstones == nil {
 		return nil, servererrs.ErrInternalServer.WrapMsg("deletion evidence is not available")
 	}
-	msgs, err := m.MsgDatabase.FindOneByDocIDs(ctx, req.ConversationIDs, req.MaxSeqs)
+	// The summary embeds quotes, so it must be read with the requesting
+	// user's view: a message that user deleted for themselves must not stay
+	// readable through the copy a quote of it embeds.
+	msgs, err := m.MsgDatabase.FindOneByDocIDs(ctx, req.UserID, req.ConversationIDs, req.MaxSeqs)
 	if err != nil {
 		return nil, err
 	}

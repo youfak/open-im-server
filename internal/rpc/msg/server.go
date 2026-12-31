@@ -141,13 +141,15 @@ func Start(ctx context.Context, config *Config, client discovery.SvcDiscoveryReg
 		return err
 	}
 	conversationClient := rpcli.NewConversationClient(conversationConn)
-	msgDatabase := controller.NewCommonMsgDatabase(msgDocModel, msgModel, seqUserCache, seqConversationCache, redisProducer)
 	// Fail closed at start up: without the deletion ledger the service must
 	// not run at all, because it could neither record a deletion nor hide one.
 	tombstones, err := lifecycle.NewMongoStore(mgocli.GetDB())
 	if err != nil {
 		return err
 	}
+	// The message database needs the ledger: a message a tombstone removed must
+	// not stay readable through the copy every quote of it embeds.
+	msgDatabase := controller.NewCommonMsgDatabase(msgDocModel, msgModel, seqUserCache, seqConversationCache, redisProducer, tombstones)
 	// Fail closed at start up: an invalid permission grant must stop the
 	// service instead of running with an unusable grant.
 	revokeGrants, err := newGrantVerifier(config.Share.Permissions)

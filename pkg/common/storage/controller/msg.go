@@ -86,7 +86,11 @@ type CommonMsgDatabase interface {
 	SetSendMsgStatus(ctx context.Context, id string, status int32) error
 	GetSendMsgStatus(ctx context.Context, id string) (int32, error)
 	SearchMessage(ctx context.Context, req *pbmsg.SearchMessageReq) (total int64, msgData []*pbmsg.SearchedMsgData, err error)
-	FindOneByDocIDs(ctx context.Context, docIDs []string, seqs map[string]int64) (map[string]*sdkws.MsgData, error)
+	// FindOneByDocIDs reads the newest stored message of each conversation.
+	// userID is the view the summary is read with; an empty userID means the
+	// caller has no user view of its own and must not decide another
+	// account's private deletion.
+	FindOneByDocIDs(ctx context.Context, userID string, docIDs []string, seqs map[string]int64) (map[string]*sdkws.MsgData, error)
 
 	// to mq
 	MsgToMQ(ctx context.Context, key string, msg2mq *sdkws.MsgData) error
@@ -111,13 +115,20 @@ type CommonMsgDatabase interface {
 	UpdateMsg(ctx context.Context, conversationID string, msg *model.MsgDataModel) error
 }
 
-func NewCommonMsgDatabase(msgDocModel database.Msg, msg cache.MsgCache, seqUser cache.SeqUser, seqConversation cache.SeqConversationCache, producer mq.Producer) CommonMsgDatabase {
+// NewCommonMsgDatabase builds the message database.
+//
+// tombstones is the deletion evidence the quote filter consults. It must be
+// present: without it a message deleted for a user would stay readable
+// through the copy every quote of it embeds, so a database built without it
+// refuses every quote whose quoted message it would have to check.
+func NewCommonMsgDatabase(msgDocModel database.Msg, msg cache.MsgCache, seqUser cache.SeqUser, seqConversation cache.SeqConversationCache, producer mq.Producer, tombstones quoteTombstones) CommonMsgDatabase {
 	return &commonMsgDatabase{
 		msgDocDatabase:  msgDocModel,
 		msgCache:        msg,
 		seqUser:         seqUser,
 		seqConversation: seqConversation,
 		producer:        producer,
+		tombstones:      tombstones,
 	}
 }
 
@@ -128,6 +139,8 @@ type commonMsgDatabase struct {
 	seqConversation cache.SeqConversationCache
 	seqUser         cache.SeqUser
 	producer        mq.Producer
+	// tombstones is the deletion evidence of the quote filter.
+	tombstones quoteTombstones
 }
 
 func (db *commonMsgDatabase) MsgToMQ(ctx context.Context, key string, msg2mq *sdkws.MsgData) error {
@@ -518,7 +531,7 @@ func (db *commonMsgDatabase) SearchMessage(ctx context.Context, req *pbmsg.Searc
 	return total, totalMsgs, nil
 }
 
-func (db *commonMsgDatabase) FindOneByDocIDs(ctx context.Context, conversationIDs []string, seqs map[string]int64) (map[string]*sdkws.MsgData, error) {
+func (db *commonMsgDatabase) FindOneByDocIDs(ctx context.Context, userID string, conversationIDs []string, seqs map[string]int64) (map[string]*sdkws.MsgData, error) {
 	totalMsgs := make(map[string]*sdkws.MsgData)
 	for _, conversationID := range conversationIDs {
 		seq, ok := seqs[conversationID]
@@ -534,7 +547,7 @@ func (db *commonMsgDatabase) FindOneByDocIDs(ctx context.Context, conversationID
 		}
 
 		index := db.msgTable.GetMsgIndex(seq)
-		if err := db.applyQuoteFilter(ctx, "", conversationID, msgInfoAt(msgs, index)); err != nil {
+		if err := db.applyQuoteFilter(ctx, userID, conversationID, msgInfoAt(msgs, index)); err != nil {
 			// Fail closed: a summary that embeds an unreadable quote must not
 			// be returned with the original content.
 			return nil, err

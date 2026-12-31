@@ -80,7 +80,11 @@ func embeddedQuote(t *testing.T, msg *model.MsgInfoModel) *quoteMsgData {
 }
 
 func quoteDatabase(msgs map[int64]*model.MsgInfoModel) *commonMsgDatabase {
-	return &commonMsgDatabase{msgDocDatabase: &stubQuoteDocDatabase{msgs: msgs}, msgTable: model.MsgDocModel{}}
+	return &commonMsgDatabase{
+		msgDocDatabase: &stubQuoteDocDatabase{msgs: msgs},
+		msgTable:       model.MsgDocModel{},
+		tombstones:     &stubQuoteTombstones{},
+	}
 }
 
 func visibleQuoted() *model.MsgInfoModel {
@@ -175,6 +179,7 @@ func TestApplyQuoteFilterFailsClosedOnADatabaseError(t *testing.T) {
 	db := &commonMsgDatabase{
 		msgDocDatabase: &stubQuoteDocDatabase{err: errors.New("database is unavailable")},
 		msgTable:       model.MsgDocModel{},
+		tombstones:     &stubQuoteTombstones{},
 	}
 	msg := quoteInfoModel(quotedMessage(12))
 	if err := db.applyQuoteFilter(ctx, "", "si_u1_u2", msg); err == nil {
@@ -194,7 +199,7 @@ func TestApplyQuoteFilterRefusesMalformedContent(t *testing.T) {
 func TestApplyQuoteFilterIgnoresOtherMessages(t *testing.T) {
 	ctx := context.Background()
 	stub := &stubQuoteDocDatabase{msgs: map[int64]*model.MsgInfoModel{12: visibleQuoted()}}
-	db := &commonMsgDatabase{msgDocDatabase: stub, msgTable: model.MsgDocModel{}}
+	db := &commonMsgDatabase{msgDocDatabase: stub, msgTable: model.MsgDocModel{}, tombstones: &stubQuoteTombstones{}}
 	cases := map[string]*model.MsgInfoModel{
 		"nil message":                    nil,
 		"nil message data":               {Msg: nil},
@@ -224,7 +229,7 @@ func TestApplyQuoteFilterIgnoresOtherMessages(t *testing.T) {
 func TestApplyQuoteFilterReadsTheConversationDocument(t *testing.T) {
 	ctx := context.Background()
 	stub := &stubQuoteDocDatabase{msgs: map[int64]*model.MsgInfoModel{12: visibleQuoted()}}
-	db := &commonMsgDatabase{msgDocDatabase: stub, msgTable: model.MsgDocModel{}}
+	db := &commonMsgDatabase{msgDocDatabase: stub, msgTable: model.MsgDocModel{}, tombstones: &stubQuoteTombstones{}}
 	if err := db.applyQuoteFilter(ctx, "", "si_u1_u2", quoteInfoModel(quotedMessage(12))); err != nil {
 		t.Fatalf("a visible quote was refused: %v", err)
 	}
