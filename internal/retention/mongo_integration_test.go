@@ -109,8 +109,8 @@ func TestMongoPolicyStoreRoundTrip(t *testing.T) {
 	if _, err := store.Get(ctx, conv); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Get without a policy = %v, want ErrNotFound", err)
 	}
-	if v, err := store.Version(ctx, conv); err != nil || v != 0 {
-		t.Fatalf("Version without a policy = (%d, %v), want (0, nil)", v, err)
+	if v, err := store.Version(ctx, conv); !errors.Is(err, ErrNotFound) || v != 0 {
+		t.Fatalf("Version without a policy = (%d, %v), want (0, ErrNotFound)", v, err)
 	}
 
 	v1, err := store.Apply(ctx, applyChange(conv, 0, 0, 1000))

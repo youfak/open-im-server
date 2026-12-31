@@ -16,6 +16,7 @@ package retention
 
 import (
 	"context"
+	"errors"
 	"sync"
 )
 
@@ -30,7 +31,8 @@ import (
 //     authoritative version, and because the content of one version never
 //     changes, such an entry carries the authoritative content;
 //   - a probe error, a store inconsistency or an uninterpretable record fails
-//     closed: nothing is returned and nothing is deleted;
+//     closed: nothing is returned and nothing is deleted, and the caller sees
+//     UNKNOWN rather than a disabled policy;
 //   - Authoritative bypasses the cache entirely and is what a deletion path
 //     must use.
 //
@@ -63,16 +65,10 @@ func (c *Cache) Authoritative(ctx context.Context, conversationID string) (Polic
 	if err != nil {
 		return Policy{}, err
 	}
-	// A record that belongs to another conversation is not this conversation's
-	// policy, whatever its version says. Applying it would delete messages
-	// under an authority nobody granted for them.
-	if p.ConversationID != conversationID {
-		return Policy{}, ErrUnreadableRecord
-	}
-	if err := p.Validate(); err != nil {
-		return Policy{}, err
-	}
-	return p, nil
+	// A record that belongs to another conversation, or one that cannot be
+	// interpreted, is not this conversation's policy: it is UNKNOWN (data
+	// corruption), never a confirmed policy.
+	return readable(conversationID, p)
 }
 
 // Resolve returns the policy of one conversation after verifying the cached
@@ -89,6 +85,11 @@ func (c *Cache) Resolve(ctx context.Context, conversationID string) (Policy, err
 	// stale cache" case the maintainer forbade.
 	version, err := c.inner.Version(ctx, conversationID)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			// The policy is gone: the result is UNKNOWN (missing), never
+			// DISABLED, and no stale entry may stay behind.
+			c.Invalidate(conversationID)
+		}
 		return Policy{}, err
 	}
 	if version < 0 {
@@ -97,6 +98,9 @@ func (c *Cache) Resolve(ctx context.Context, conversationID string) (Policy, err
 		return Policy{}, ErrUnreadableRecord
 	}
 	if version == 0 {
+		// Zero is not a stored version. A reader that answers zero instead of
+		// ErrNotFound cannot confirm a policy: UNKNOWN (missing), never
+		// DISABLED.
 		c.Invalidate(conversationID)
 		return Policy{}, ErrNotFound
 	}
@@ -127,7 +131,9 @@ func (c *Cache) Resolve(ctx context.Context, conversationID string) (Policy, err
 		return Policy{}, ErrUnreadableRecord
 	}
 	if err := p.Validate(); err != nil {
-		return Policy{}, err
+		// The store answered with a record that cannot be interpreted: data
+		// corruption, UNKNOWN, never DISABLED.
+		return Policy{}, wrapUnreadableRecord(err)
 	}
 	c.mu.Lock()
 	c.entries[conversationID] = p

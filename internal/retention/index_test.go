@@ -41,7 +41,7 @@ func mustExpiry(t *testing.T, conversationID string, version int64, seq int64, a
 	p.PolicyVersion = version
 	p.EffectiveFromSeq = 1
 	p.TTLSeconds = ttlSeconds
-	e, outcome, err := RecordExpiry(p, seq, acceptedAtMs)
+	e, outcome, err := RecordExpiry(PolicyStateEnabled, p, seq, acceptedAtMs)
 	if err != nil || outcome != OutcomeRecorded {
 		t.Fatalf("RecordExpiry(%q, %d, %d) = (%d, %v)", conversationID, version, seq, outcome, err)
 	}

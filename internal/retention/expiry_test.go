@@ -25,7 +25,7 @@ import (
 func TestRecordExpiryComputesTheServerDeadline(t *testing.T) {
 	p := validPolicy()
 	p.EffectiveFromSeq = 5
-	e, outcome, err := RecordExpiry(p, 5, 1_000_000)
+	e, outcome, err := RecordExpiry(PolicyStateEnabled, p, 5, 1_000_000)
 	if err != nil {
 		t.Fatalf("RecordExpiry: %v", err)
 	}
@@ -52,14 +52,14 @@ func TestRecordExpiryComputesTheServerDeadline(t *testing.T) {
 func TestRecordExpiryRecordsNothingWhenThePolicyDoesNotGovern(t *testing.T) {
 	disabled := validPolicy()
 	disabled.Enabled = false
-	if _, outcome, err := RecordExpiry(disabled, 10, 1000); err != nil || outcome != OutcomePolicyDisabled {
+	if _, outcome, err := RecordExpiry(PolicyStateDisabled, disabled, 10, 1000); err != nil || outcome != OutcomePolicyDisabled {
 		t.Fatalf("disabled policy = (%d, %v), want OutcomePolicyDisabled", outcome, err)
 	}
 
 	p := validPolicy()
 	p.EffectiveFromSeq = 10
 	for _, seq := range []int64{1, 9} {
-		if _, outcome, err := RecordExpiry(p, seq, 1000); err != nil || outcome != OutcomeBeforeBoundary {
+		if _, outcome, err := RecordExpiry(PolicyStateEnabled, p, seq, 1000); err != nil || outcome != OutcomeBeforeBoundary {
 			t.Fatalf("seq %d = (%d, %v), want OutcomeBeforeBoundary", seq, outcome, err)
 		}
 	}
@@ -68,25 +68,25 @@ func TestRecordExpiryRecordsNothingWhenThePolicyDoesNotGovern(t *testing.T) {
 func TestRecordExpiryRefusesWhatItCannotInterpret(t *testing.T) {
 	reserved := validPolicy()
 	reserved.Mode = ModeViewOnce
-	if _, _, err := RecordExpiry(reserved, 10, 1000); !errors.Is(err, ErrModeNotEnabled) {
+	if _, _, err := RecordExpiry(PolicyStateEnabled, reserved, 10, 1000); !errors.Is(err, ErrModeNotEnabled) {
 		t.Fatalf("reserved mode = %v, want ErrModeNotEnabled", err)
 	}
 
 	broken := validPolicy()
 	broken.ConversationID = ""
-	if _, _, err := RecordExpiry(broken, 10, 1000); !errors.Is(err, ErrInvalidArgument) {
+	if _, _, err := RecordExpiry(PolicyStateEnabled, broken, 10, 1000); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("uninterpretable policy = %v, want ErrInvalidArgument", err)
 	}
 
 	p := validPolicy()
 	p.EffectiveFromSeq = 1
-	if _, _, err := RecordExpiry(p, 0, 1000); !errors.Is(err, ErrInvalidArgument) {
+	if _, _, err := RecordExpiry(PolicyStateEnabled, p, 0, 1000); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("zero seq = %v, want ErrInvalidArgument", err)
 	}
-	if _, _, err := RecordExpiry(p, 1, 0); !errors.Is(err, ErrInvalidArgument) {
+	if _, _, err := RecordExpiry(PolicyStateEnabled, p, 1, 0); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("zero acceptance time = %v, want ErrInvalidArgument", err)
 	}
-	if _, _, err := RecordExpiry(p, 1, math.MaxInt64); !errors.Is(err, ErrInvalidArgument) {
+	if _, _, err := RecordExpiry(PolicyStateEnabled, p, 1, math.MaxInt64); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("overflowing deadline = %v, want ErrInvalidArgument", err)
 	}
 }
@@ -94,7 +94,7 @@ func TestRecordExpiryRefusesWhatItCannotInterpret(t *testing.T) {
 func TestExpiredAndMustHide(t *testing.T) {
 	p := validPolicy()
 	p.EffectiveFromSeq = 1
-	e, outcome, err := RecordExpiry(p, 1, 1000)
+	e, outcome, err := RecordExpiry(PolicyStateEnabled, p, 1, 1000)
 	if err != nil || outcome != OutcomeRecorded {
 		t.Fatalf("RecordExpiry = (%d, %v)", outcome, err)
 	}
@@ -133,7 +133,7 @@ func TestDisabledPolicyStillGovernsNothing(t *testing.T) {
 	// message already carries: the deadline lives on the message record.
 	p := validPolicy()
 	p.EffectiveFromSeq = 1
-	e, outcome, err := RecordExpiry(p, 1, 1000)
+	e, outcome, err := RecordExpiry(PolicyStateEnabled, p, 1, 1000)
 	if err != nil || outcome != OutcomeRecorded {
 		t.Fatalf("RecordExpiry = (%d, %v)", outcome, err)
 	}
@@ -141,7 +141,7 @@ func TestDisabledPolicyStillGovernsNothing(t *testing.T) {
 	off.Enabled = false
 	off.PolicyVersion = 2
 	off.EffectiveFromSeq = 2
-	if _, outcome, err := RecordExpiry(off, 2, 2000); err != nil || outcome != OutcomePolicyDisabled {
+	if _, outcome, err := RecordExpiry(PolicyStateDisabled, off, 2, 2000); err != nil || outcome != OutcomePolicyDisabled {
 		t.Fatalf("disabled policy = (%d, %v), want OutcomePolicyDisabled", outcome, err)
 	}
 	if e.ExpiresAtMs() != 1000+3600*1000 {

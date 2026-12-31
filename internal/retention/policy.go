@@ -30,6 +30,13 @@
 //   - a cache is never the only basis of a deletion: every resolution probes
 //     the authoritative version first, and an unreadable or inconsistent
 //     answer fails closed instead of guessing;
+//   - the authoritative policy state is tri-state (DEC-23, ADR 0026):
+//     ENABLED when an interpretable policy explicitly enables automatic
+//     deletion, DISABLED when an interpretable policy explicitly disables it,
+//     and UNKNOWN when the authoritative policy cannot be confirmed. A missing
+//     record (ErrNotFound), a database failure (ErrStoreFailure) and data
+//     corruption (ErrUnreadableRecord) are all UNKNOWN, never DISABLED, and
+//     they stay distinguishable so they can be monitored and recovered;
 //   - the expiry deadline of a message is computed by the server from the
 //     policy and the server acceptance time; a client can never supply it;
 //   - the expiry task index is managed by the message service and is
@@ -46,11 +53,15 @@
 // scheduler runs, no read path filters by deadline and no audit persistence
 // exists, so no caller may treat this package as an active expiry mechanism.
 // Because no production writer of a policy exists yet, every conversation has
-// no policy, which means no message can receive a deadline.
+// no policy. Under DEC-23 that is the UNKNOWN state, not DISABLED: no caller
+// may treat it as "automatic deletion is off" or as "the message is kept
+// forever", and no message can receive a deadline until a policy is
+// confirmed.
 package retention
 
 import (
 	"errors"
+	"fmt"
 	"strconv"
 
 	"github.com/openimsdk/open-im-server/v3/internal/lifecycle"
@@ -62,8 +73,17 @@ import (
 var (
 	// ErrInvalidArgument means a required field is missing or malformed.
 	ErrInvalidArgument = errors.New("retention: invalid argument")
-	// ErrNotFound means the conversation has no policy record at all.
+	// ErrNotFound means the conversation has no policy record at all or, for
+	// Governing, that no stored version governs the sequence. Under DEC-23 it
+	// is not DISABLED: a missing record is UNKNOWN and must never be read as
+	// "automatic deletion is off" or "the message is kept forever". It stays
+	// distinguishable from ErrStoreFailure and ErrUnreadableRecord.
 	ErrNotFound = errors.New("retention: policy not found")
+	// ErrStoreFailure means the policy store could not be queried or written:
+	// a database failure, not an absent record and not an uninterpretable one.
+	// Under DEC-23 it is UNKNOWN, distinguishable from ErrNotFound and
+	// ErrUnreadableRecord for monitoring and recovery.
+	ErrStoreFailure = errors.New("retention: policy store unavailable")
 	// ErrVersionConflict means the caller did not read the current version, so
 	// its change must be refused instead of applied on top of a newer one.
 	ErrVersionConflict = errors.New("retention: policy version conflict")
@@ -74,7 +94,12 @@ var (
 	// ErrUnreadableRecord means a stored record cannot be interpreted, or two
 	// authoritative answers disagree. The caller must refuse instead of
 	// guessing, because guessing would delete a message that is still due.
+	// Under DEC-23 it is the data corruption case of UNKNOWN.
 	ErrUnreadableRecord = errors.New("retention: stored record cannot be interpreted")
+	// ErrPolicyUnknown means an operation was asked to act on an UNKNOWN policy
+	// state. DEC-23 forbids guessing: UNKNOWN is refused and is never treated
+	// as DISABLED and never silently skipped.
+	ErrPolicyUnknown = errors.New("retention: policy state is unknown")
 	// ErrBoundaryMovedBackwards means a change would apply to sequences that
 	// an earlier version already governs, which would rewrite history.
 	ErrBoundaryMovedBackwards = errors.New("retention: effective boundary moved backwards")
@@ -83,6 +108,121 @@ var (
 	// ErrTaskConflict means a task identifier was reused with different fields.
 	ErrTaskConflict = errors.New("retention: task identifier reused with different fields")
 )
+
+// PolicyState is the authoritative retention policy state of one conversation
+// (DEC-23, ADR 0026). It is independent of Mode: Mode describes how an enabled
+// policy computes a deadline, while PolicyState describes whether the
+// authoritative policy is confirmed enabled, confirmed disabled, or cannot be
+// determined. ErrNotFound must never be read as PolicyStateDisabled.
+type PolicyState int
+
+const (
+	// PolicyStateUnknown is the zero value: the authoritative policy cannot be
+	// confirmed. A missing record, a database failure and data corruption all
+	// map here, and DEC-23 requires refusing delivery instead of guessing or
+	// defaulting to permanent storage.
+	PolicyStateUnknown PolicyState = iota
+	// PolicyStateEnabled means an interpretable authoritative policy explicitly
+	// enables automatic deletion.
+	PolicyStateEnabled
+	// PolicyStateDisabled means an interpretable authoritative policy explicitly
+	// disables automatic deletion.
+	PolicyStateDisabled
+)
+
+// String returns the stable name of the state. An undefined value reports
+// UNKNOWN so an unexpected value can never be mistaken for a confirmed one.
+func (s PolicyState) String() string {
+	switch s {
+	case PolicyStateEnabled:
+		return "ENABLED"
+	case PolicyStateDisabled:
+		return "DISABLED"
+	default:
+		return "UNKNOWN"
+	}
+}
+
+// PolicyFailure classifies why a policy read could not confirm a policy.
+// Every non-None value maps to PolicyStateUnknown; the values stay
+// distinguishable so missing records, database failures and data corruption
+// can be monitored and recovered separately (DEC-23 requirement 5).
+type PolicyFailure int
+
+const (
+	// PolicyFailureNone means the policy was confirmed.
+	PolicyFailureNone PolicyFailure = iota
+	// PolicyFailureMissing means no policy or no governing version exists
+	// (ErrNotFound).
+	PolicyFailureMissing
+	// PolicyFailureDatabase means the store could not be queried or written
+	// (ErrStoreFailure).
+	PolicyFailureDatabase
+	// PolicyFailureCorruption means a stored record cannot be interpreted or two
+	// authoritative answers disagree (ErrUnreadableRecord).
+	PolicyFailureCorruption
+	// PolicyFailureOther means the read failed for another reason, such as a
+	// malformed argument or an unconfigured reader.
+	PolicyFailureOther
+)
+
+// PolicyFailureOf classifies an error returned by a policy read.
+func PolicyFailureOf(err error) PolicyFailure {
+	switch {
+	case err == nil:
+		return PolicyFailureNone
+	case errors.Is(err, ErrNotFound):
+		return PolicyFailureMissing
+	case errors.Is(err, ErrStoreFailure):
+		return PolicyFailureDatabase
+	case errors.Is(err, ErrUnreadableRecord):
+		return PolicyFailureCorruption
+	default:
+		return PolicyFailureOther
+	}
+}
+
+// ClassifyPolicy turns the result of a policy read into the DEC-23 tri-state
+// and the failure classification. A nil error only confirms a policy that can
+// be interpreted; anything else is UNKNOWN and never DISABLED.
+func ClassifyPolicy(p Policy, err error) (PolicyState, PolicyFailure) {
+	if err != nil {
+		return PolicyStateUnknown, PolicyFailureOf(err)
+	}
+	if p.Validate() != nil {
+		// A record that cannot be interpreted is data corruption, never a
+		// confirmed policy.
+		return PolicyStateUnknown, PolicyFailureCorruption
+	}
+	if p.Enabled {
+		return PolicyStateEnabled, PolicyFailureNone
+	}
+	return PolicyStateDisabled, PolicyFailureNone
+}
+
+// PolicyStateOf reports the DEC-23 tri-state of a policy read result.
+func PolicyStateOf(p Policy, err error) PolicyState {
+	state, _ := ClassifyPolicy(p, err)
+	return state
+}
+
+// wrapStoreFailure marks a store error as a database failure while keeping
+// the underlying cause inspectable with errors.Is.
+func wrapStoreFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrStoreFailure, err)
+}
+
+// wrapUnreadableRecord marks a stored record that cannot be interpreted as
+// data corruption while keeping the underlying cause inspectable.
+func wrapUnreadableRecord(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrUnreadableRecord, err)
+}
 
 // MaxTTLSeconds bounds a retention window so a deadline can never overflow a
 // 64 bit millisecond timestamp. It is ten years.

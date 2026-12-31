@@ -339,8 +339,11 @@ func TestReaderRejectsMalformedArgument(t *testing.T) {
 		t.Fatalf("Version(\"\") = %v, want ErrInvalidArgument", err)
 	}
 	version, err := s.Version(ctx, "unknown")
-	if err != nil || version != 0 {
-		t.Fatalf("Version(unknown) = (%d, %v), want (0, nil)", version, err)
+	if !errors.Is(err, ErrNotFound) || version != 0 {
+		t.Fatalf("Version(unknown) = (%d, %v), want (0, ErrNotFound)", version, err)
+	}
+	if state := PolicyStateOf(Policy{}, err); state != PolicyStateUnknown {
+		t.Fatalf("Version(unknown) state = %v, want UNKNOWN", state)
 	}
 }
 

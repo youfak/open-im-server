@@ -27,11 +27,15 @@ import "context"
 // Rules:
 //   - Governing returns the stored version with the highest policy version
 //     whose effective boundary is at or below seq;
-//   - it returns ErrNotFound when no stored version governs that sequence,
-//     which is not a failure of the store: the message simply keeps its
-//     original semantics and no deadline may be recorded for it;
+//   - it returns ErrNotFound when no stored version governs that sequence:
+//     either the conversation has no policy at all or seq is below every
+//     effective boundary. Under DEC-23 that is UNKNOWN, not DISABLED and not
+//     "the message keeps its original semantics": no deadline may be recorded
+//     and the caller must not guess that automatic deletion is off;
 //   - it returns ErrInvalidArgument for an empty conversation identifier or
 //     a non-positive sequence;
+//   - a store that could not be queried returns ErrStoreFailure, which is also
+//     UNKNOWN;
 //   - a stored record that cannot be interpreted, or that belongs to another
 //     conversation, returns ErrUnreadableRecord; it is never skipped in
 //     favour of an older version, because applying an older version would

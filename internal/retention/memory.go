@@ -50,8 +50,9 @@ func (s *MemoryStore) Get(_ context.Context, conversationID string) (Policy, err
 	return readable(conversationID, p)
 }
 
-// Version implements Reader. It returns zero with a nil error when the
-// conversation has no policy.
+// Version implements Reader. It returns ErrNotFound when the conversation
+// has no policy; under DEC-23 a missing record is UNKNOWN, never DISABLED, so
+// a zero version is never returned as a successful answer.
 func (s *MemoryStore) Version(_ context.Context, conversationID string) (int64, error) {
 	if conversationID == "" {
 		return 0, ErrInvalidArgument
@@ -60,7 +61,7 @@ func (s *MemoryStore) Version(_ context.Context, conversationID string) (int64, 
 	defer s.mu.Unlock()
 	p, ok := s.current[conversationID]
 	if !ok {
-		return 0, nil
+		return 0, ErrNotFound
 	}
 	if _, err := readable(conversationID, p); err != nil {
 		return 0, err

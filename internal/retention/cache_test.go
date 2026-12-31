@@ -189,8 +189,13 @@ func TestAuthoritativeRefusesAnUninterpretableRecord(t *testing.T) {
 	f := newFakeReader()
 	f.policy.TTLSeconds = 0
 	c := NewCache(f)
-	if _, err := c.Authoritative(ctx, "c1"); !errors.Is(err, ErrInvalidArgument) {
-		t.Fatalf("Authoritative = %v, want ErrInvalidArgument", err)
+	// An uninterpretable stored record is data corruption (UNKNOWN), never a
+	// confirmed policy and never a raw validation error from another layer.
+	if _, err := c.Authoritative(ctx, "c1"); !errors.Is(err, ErrUnreadableRecord) {
+		t.Fatalf("Authoritative = %v, want ErrUnreadableRecord", err)
+	}
+	if _, failure := ClassifyPolicy(Policy{}, ErrUnreadableRecord); failure != PolicyFailureCorruption {
+		t.Fatalf("failure = %v, want PolicyFailureCorruption", failure)
 	}
 }
 

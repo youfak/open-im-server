@@ -24,11 +24,16 @@ import "context"
 // Rules:
 //   - Get returns the authoritative current policy, or ErrNotFound when the
 //     conversation has none; a malformed argument returns ErrInvalidArgument;
-//   - Version returns the authoritative current version, or zero with a nil
-//     error when the conversation has no policy;
+//   - Version returns the authoritative current version, or ErrNotFound when
+//     the conversation has no policy; zero is not a stored version and must
+//     not be returned as a successful answer;
 //   - neither method ever writes, and neither may return a record that
 //     cannot be interpreted: an implementation must return ErrUnreadableRecord
-//     instead.
+//     instead; a store that could not be queried returns ErrStoreFailure;
+//   - under DEC-23 every error of Get or Version is UNKNOWN, never DISABLED: a
+//     missing policy (ErrNotFound), a database failure (ErrStoreFailure) and
+//     data corruption (ErrUnreadableRecord) stay distinguishable through the
+//     sentinel errors but none of them confirms a policy.
 type Reader interface {
 	Get(ctx context.Context, conversationID string) (Policy, error)
 	Version(ctx context.Context, conversationID string) (int64, error)

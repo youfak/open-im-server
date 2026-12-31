@@ -17,8 +17,10 @@ package retention
 import "math"
 
 // Outcome reports what RecordExpiry decided. Only OutcomeRecorded means an
-// expiry record exists; every other value means the message keeps its
-// original semantics and no deadline may be written for it.
+// expiry record exists. OutcomePolicyDisabled is a confirmed DISABLED policy;
+// OutcomePolicyUnknown is an unconfirmed UNKNOWN policy, which DEC-23 requires
+// refusing instead of treating as disabled or silently writing no deadline.
+// For every value other than OutcomeRecorded no deadline may be written.
 type Outcome int
 
 const (
@@ -35,6 +37,10 @@ const (
 	// boundary of the current policy version, so the current version does not
 	// govern it.
 	OutcomeBeforeBoundary
+	// OutcomePolicyUnknown means the authoritative policy state is UNKNOWN, so
+	// no deadline may be recorded and the message must not be delivered
+	// (DEC-23). It is never OutcomePolicyDisabled.
+	OutcomePolicyUnknown
 )
 
 // Expiry is the authoritative expiry record of one message.
@@ -97,12 +103,18 @@ func (e Expiry) Expired(nowMs int64) bool {
 // when the scheduler is late.
 func (e Expiry) MustHide(nowMs int64) bool { return e.Expired(nowMs) }
 
-// RecordExpiry computes the authoritative deadline of one message.
+// RecordExpiry computes the authoritative deadline of one message from the
+// tri-state result of the policy read (DEC-23, ADR 0026).
 //
 // Rules:
+//   - state must be PolicyStateEnabled or PolicyStateDisabled; PolicyStateUnknown
+//     and any undefined state are refused with ErrPolicyUnknown and
+//     OutcomePolicyUnknown, never treated as a disabled policy and never
+//     silently skipped;
+//   - state must agree with p.Enabled, otherwise the call is refused;
 //   - the policy must be interpretable, otherwise the call fails closed;
 //   - seq must be positive and acceptedAtMs must be a positive server time;
-//   - a disabled policy records nothing (OutcomePolicyDisabled);
+//   - a confirmed disabled policy records nothing (OutcomePolicyDisabled);
 //   - a message below the effective boundary records nothing
 //     (OutcomeBeforeBoundary), because an earlier version, or no version at
 //     all, governs it;
@@ -111,7 +123,21 @@ func (e Expiry) MustHide(nowMs int64) bool { return e.Expired(nowMs) }
 //
 // No parameter of this function is a client supplied deadline: acceptedAtMs is
 // the server acceptance time of the message.
-func RecordExpiry(p Policy, seq int64, acceptedAtMs int64) (Expiry, Outcome, error) {
+func RecordExpiry(state PolicyState, p Policy, seq int64, acceptedAtMs int64) (Expiry, Outcome, error) {
+	switch state {
+	case PolicyStateEnabled:
+		if !p.Enabled {
+			return Expiry{}, OutcomeUnspecified, ErrInvalidArgument
+		}
+	case PolicyStateDisabled:
+		if p.Enabled {
+			return Expiry{}, OutcomeUnspecified, ErrInvalidArgument
+		}
+	default:
+		// UNKNOWN (and any undefined state) is refused: DEC-23 forbids both
+		// treating it as DISABLED and silently skipping the deadline.
+		return Expiry{}, OutcomePolicyUnknown, ErrPolicyUnknown
+	}
 	if err := p.Validate(); err != nil {
 		return Expiry{}, OutcomeUnspecified, err
 	}

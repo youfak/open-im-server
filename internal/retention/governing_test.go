@@ -85,8 +85,17 @@ func TestResolveGoverningRejectsAMalformedArgument(t *testing.T) {
 }
 
 func TestResolveGoverningReportsAnUngovernedSequence(t *testing.T) {
-	if _, err := resolveGoverning("c1", 1, Policy{}, false); !errors.Is(err, ErrNotFound) {
+	p, err := resolveGoverning("c1", 1, Policy{}, false)
+	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+	// DEC-23: an ungoverned sequence is UNKNOWN (missing), never DISABLED and
+	// never "keep the original semantics".
+	if state := PolicyStateOf(p, err); state != PolicyStateUnknown {
+		t.Fatalf("state = %v, want UNKNOWN", state)
+	}
+	if failure := PolicyFailureOf(err); failure != PolicyFailureMissing {
+		t.Fatalf("failure = %v, want PolicyFailureMissing", failure)
 	}
 }
 
@@ -101,8 +110,8 @@ func TestMemoryStoreGoverningFollowsTheEffectiveBoundary(t *testing.T) {
 	ctx := context.Background()
 	s := NewMemoryStore()
 
-	if _, err := s.Governing(ctx, "c1", 1); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("err = %v, want ErrNotFound for a conversation without a policy", err)
+	if p, err := s.Governing(ctx, "c1", 1); !errors.Is(err, ErrNotFound) || PolicyStateOf(p, err) != PolicyStateUnknown {
+		t.Fatalf("Governing without a policy = (%v, %v), want UNKNOWN and ErrNotFound", p, err)
 	}
 	if _, err := s.Governing(ctx, "", 1); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("err = %v, want ErrInvalidArgument", err)

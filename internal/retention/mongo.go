@@ -111,23 +111,29 @@ func NewMongoStore(db *mongo.Database) (*MongoStore, error) {
 		},
 		{Keys: bson.D{{Key: "conversation_id", Value: 1}, {Key: "effective_from_seq", Value: 1}}},
 	}); err != nil {
-		return nil, err
+		return nil, wrapStoreFailure(err)
 	}
 	return s, nil
 }
 
 // current returns the newest stored version of one conversation.
 func (s *MongoStore) current(ctx context.Context, conversationID string) (Policy, bool, error) {
-	var d policyDoc
-	err := s.policies.FindOne(ctx,
+	res := s.policies.FindOne(ctx,
 		bson.M{"conversation_id": conversationID},
 		options.FindOne().SetSort(bson.D{{Key: "policy_version", Value: -1}}),
-	).Decode(&d)
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		return Policy{}, false, nil
+	)
+	if err := res.Err(); err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return Policy{}, false, nil
+		}
+		// The store could not be queried: UNKNOWN / database failure.
+		return Policy{}, false, wrapStoreFailure(err)
 	}
-	if err != nil {
-		return Policy{}, false, err
+	var d policyDoc
+	if err := res.Decode(&d); err != nil {
+		// The query succeeded but the stored document cannot be decoded:
+		// UNKNOWN / data corruption.
+		return Policy{}, false, wrapUnreadableRecord(err)
 	}
 	// A stored record that cannot be interpreted, or that belongs to another
 	// conversation, must never be answered: Get, Version and Apply all fail
@@ -154,8 +160,9 @@ func (s *MongoStore) Get(ctx context.Context, conversationID string) (Policy, er
 	return p, nil
 }
 
-// Version implements Reader. It returns zero with a nil error when the
-// conversation has no policy.
+// Version implements Reader. It returns ErrNotFound when the conversation has
+// no policy; under DEC-23 a missing record is UNKNOWN, never DISABLED, so a
+// zero version is never returned as a successful answer.
 func (s *MongoStore) Version(ctx context.Context, conversationID string) (int64, error) {
 	if conversationID == "" {
 		return 0, ErrInvalidArgument
@@ -165,7 +172,7 @@ func (s *MongoStore) Version(ctx context.Context, conversationID string) (int64,
 		return 0, err
 	}
 	if !ok {
-		return 0, nil
+		return 0, ErrNotFound
 	}
 	return p.PolicyVersion, nil
 }
@@ -175,19 +182,27 @@ func (s *MongoStore) Governing(ctx context.Context, conversationID string, seq i
 	if conversationID == "" || seq <= 0 {
 		return Policy{}, ErrInvalidArgument
 	}
-	var d policyDoc
-	err := s.policies.FindOne(ctx,
+	res := s.policies.FindOne(ctx,
 		bson.M{
 			"conversation_id":    conversationID,
 			"effective_from_seq": bson.M{"$lte": seq},
 		},
 		options.FindOne().SetSort(bson.D{{Key: "policy_version", Value: -1}}),
-	).Decode(&d)
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		return Policy{}, ErrNotFound
+	)
+	if err := res.Err(); err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			// No policy at all or no version at or below seq: UNKNOWN (missing),
+			// never DISABLED.
+			return Policy{}, ErrNotFound
+		}
+		// The store could not be queried: UNKNOWN / database failure.
+		return Policy{}, wrapStoreFailure(err)
 	}
-	if err != nil {
-		return Policy{}, err
+	var d policyDoc
+	if err := res.Decode(&d); err != nil {
+		// The query succeeded but the stored document cannot be decoded:
+		// UNKNOWN / data corruption.
+		return Policy{}, wrapUnreadableRecord(err)
 	}
 	return resolveGoverning(conversationID, seq, fromPolicyDoc(d), true)
 }
@@ -246,7 +261,7 @@ func (s *MongoStore) Apply(ctx context.Context, c Change) (Policy, error) {
 			// not read the current one.
 			return Policy{}, ErrVersionConflict
 		}
-		return Policy{}, err
+		return Policy{}, wrapStoreFailure(err)
 	}
 	return p, nil
 }
