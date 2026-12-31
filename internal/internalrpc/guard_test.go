@@ -219,7 +219,7 @@ func TestForbiddenMethodsCannotBeReached(t *testing.T) {
 		"/openim.conversation.conversation/SetConversationMinSeq",
 		"/openim.conversation.conversation/SetConversation",
 		"/openim.conversation.conversation/UpdateConversation",
-		"/openim.msg.msg/ClearUserConversationMsg",
+		"/openim.conversation.conversation/ClearUserConversationMsg",
 		"/openim.msg.msg/ClearConversationsMsg",
 		"/openim.msg.msg/DestructMsgs",
 		"/openim.msg.msg/DeleteMsgs",

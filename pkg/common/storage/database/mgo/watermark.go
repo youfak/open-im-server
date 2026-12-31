@@ -23,8 +23,9 @@ import (
 
 // validateWatermarkNonNegative rejects values that can never be a stored
 // watermark. Zero stays legal because it is a semantic sentinel (unset / no
-// upper limit); the -1 ClearUserConversationMsg sentinel never reaches the
-// storage layer because the caller skips the min_seq write for it.
+// upper limit). The -1 sentinel the removed ClearUserConversationMsg path
+// used no longer reaches the storage layer: that entry is refused and writes
+// no watermark at all.
 func validateWatermarkNonNegative(seq int64) error {
 	if seq < 0 {
 		return database.ErrWatermarkInvalid.WrapMsg("watermark must not be negative", "seq", seq)

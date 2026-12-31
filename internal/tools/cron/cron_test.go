@@ -6,7 +6,6 @@ import (
 
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
 	kdisc "github.com/openimsdk/open-im-server/v3/pkg/common/discovery"
-	pbconversation "github.com/openimsdk/protocol/conversation"
 	"github.com/openimsdk/protocol/msg"
 	"github.com/openimsdk/protocol/third"
 	"github.com/openimsdk/tools/mcontext"
@@ -39,11 +38,6 @@ func TestName(t *testing.T) {
 		panic(err)
 	}
 
-	conversationConn, err := client.GetConn(ctx, "conversation-rpc-service")
-	if err != nil {
-		panic(err)
-	}
-
 	srv := &cronServer{
 		ctx: ctx,
 		config: &Config{
@@ -53,10 +47,9 @@ func TestName(t *testing.T) {
 				DeleteObjectType:  []string{"msg-picture", "msg-file", "msg-voice", "msg-video", "msg-video-snapshot", "sdklog", ""},
 			},
 		},
-		cron:               cron.New(),
-		msgClient:          msg.NewMsgClient(msgConn),
-		conversationClient: pbconversation.NewConversationClient(conversationConn),
-		thirdClient:        third.NewThirdClient(thirdConn),
+		cron:        cron.New(),
+		msgClient:   msg.NewMsgClient(msgConn),
+		thirdClient: third.NewThirdClient(thirdConn),
 	}
 	srv.deleteMsg()
 	//srv.clearS3()

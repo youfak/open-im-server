@@ -9,7 +9,6 @@ import (
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
 	disetcd "github.com/openimsdk/open-im-server/v3/pkg/common/discovery/etcd"
 	"github.com/openimsdk/open-im-server/v3/pkg/dbbuild"
-	pbconversation "github.com/openimsdk/protocol/conversation"
 	"github.com/openimsdk/protocol/msg"
 	"github.com/openimsdk/protocol/third"
 	"github.com/openimsdk/tools/discovery"
@@ -52,10 +51,9 @@ func Start(ctx context.Context, conf *Config, client discovery.SvcDiscoveryRegis
 	ctx = mcontext.SetOpUserID(ctx, conf.Share.IMAdminUser.UserIDs[0])
 
 	var (
-		err                error
-		msgClient          msg.MsgClient
-		conversationClient pbconversation.ConversationClient
-		thirdClient        third.ThirdClient
+		err         error
+		msgClient   msg.MsgClient
+		thirdClient third.ThirdClient
 	)
 	if chatRecords {
 		msgConn, err := client.GetConn(ctx, conf.Discovery.RpcService.Msg)
@@ -66,12 +64,7 @@ func Start(ctx context.Context, conf *Config, client discovery.SvcDiscoveryRegis
 		if err != nil {
 			return err
 		}
-		conversationConn, err := client.GetConn(ctx, conf.Discovery.RpcService.Conversation)
-		if err != nil {
-			return err
-		}
 		msgClient = msg.NewMsgClient(msgConn)
-		conversationClient = pbconversation.NewConversationClient(conversationConn)
 		thirdClient = third.NewThirdClient(thirdConn)
 	}
 
@@ -97,13 +90,12 @@ func Start(ctx context.Context, conf *Config, client discovery.SvcDiscoveryRegis
 	}
 
 	srv := &cronServer{
-		ctx:                ctx,
-		config:             conf,
-		cron:               cron.New(),
-		msgClient:          msgClient,
-		conversationClient: conversationClient,
-		thirdClient:        thirdClient,
-		locker:             locker,
+		ctx:         ctx,
+		config:      conf,
+		cron:        cron.New(),
+		msgClient:   msgClient,
+		thirdClient: thirdClient,
+		locker:      locker,
 	}
 
 	if err := srv.registerAttachmentGC(ctx, defaultAttachmentGCAssembler(conf)); err != nil {
@@ -131,13 +123,12 @@ func Start(ctx context.Context, conf *Config, client discovery.SvcDiscoveryRegis
 }
 
 type cronServer struct {
-	ctx                context.Context
-	config             *Config
-	cron               *cron.Cron
-	msgClient          msg.MsgClient
-	conversationClient pbconversation.ConversationClient
-	thirdClient        third.ThirdClient
-	locker             Locker
+	ctx         context.Context
+	config      *Config
+	cron        *cron.Cron
+	msgClient   msg.MsgClient
+	thirdClient third.ThirdClient
+	locker      Locker
 }
 
 func (c *cronServer) registerClearS3() error {
@@ -162,9 +153,22 @@ func (c *cronServer) registerDeleteMsg() error {
 	return errs.WrapMsg(err, "failed to register delete msg cron task")
 }
 
+// registerClearUserMsg no longer schedules the legacy task, and the cron
+// server no longer holds a conversation client at all.
+//
+// The task cleared conversations through ClearUserConversationMsg, which had
+// no authorization, wrote no tombstone, kept no idempotency record and
+// produced no audit, and it ran under an IM administrator account this job
+// impersonated (KI-117). An unauthorized clear can remove messages that are
+// still inside their retention window, so the capability is removed here
+// instead of being left unused.
+//
+// Scheduled expiry moves into the message service, where the deletion ledger,
+// the ActionAutoExpire policy and the ActorSystem principal already live
+// (maintainer decision 2026-12-31, ADR 0021 §18). Until that path exists
+// message auto-expiry stays paused, which is why this is logged at warning
+// level: the absence of the task must not be read as "expiry runs".
 func (c *cronServer) registerClearUserMsg() error {
-	_, err := c.cron.AddFunc(c.config.CronTask.CronExecuteTime, func() {
-		c.locker.ExecuteWithLock(c.ctx, "clearUserMsg", c.clearUserMsg)
-	})
-	return errs.WrapMsg(err, "failed to register clear user msg cron task")
+	log.ZWarn(c.ctx, "message auto-expiry is paused: the legacy clear user msg task is not scheduled and its entry is refused; scheduled expiry runs in the message service once that path exists", nil)
+	return nil
 }
