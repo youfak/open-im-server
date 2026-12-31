@@ -203,11 +203,13 @@ func Start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegist
 			if tokenKicker == nil && cfg.Discovery.RpcService.Auth != "" {
 				conn, err := client.GetConn(ctx, cfg.Discovery.RpcService.Auth)
 				if err != nil {
-					// The bindings are still removed and the directory version
-					// advances. The token-level kick is the part that needs the
-					// auth domain; record the gap instead of silently assuming
-					// the connection was kicked.
-					log.ZWarn(ctx, "auth service unavailable; revoked tokens are only rejected after their binding disappears", err)
+					// The token-level kick is the part that needs the auth
+					// domain. A revocation still holds without it: the device
+					// token binding is kept, so ParseToken keeps resolving the
+					// tokens to the device trust state instead of treating them
+					// as unbound. Record the gap instead of claiming the tokens
+					// were kicked.
+					log.ZWarn(ctx, "auth service unavailable; the tokens cannot be kicked and stay gated by the kept device binding and its trust state", err)
 				} else {
 					tokenKicker = authTokenKicker{client: rpcli.NewAuthClient(conn)}
 				}

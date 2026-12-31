@@ -713,15 +713,6 @@ func (s *deviceServer) RevokeDevice(ctx context.Context, req *pbdevice.RevokeDev
 		}
 		lastVersion = target.TrustVersion
 
-		// Access is blocked immediately: the bindings go away and the tokens
-		// are kicked, so an unexpired token of this device stops working.
-		bindings, err := s.store.TokensForDevice(ctx, userID, target.DeviceID)
-		if err != nil {
-			return nil, err
-		}
-		if err := s.store.DeleteTokenBindings(ctx, userID, target.DeviceID); err != nil {
-			return nil, err
-		}
 		// The key material of a revoked device leaves circulation with it: a
 		// peer must never be able to start a session with a credential that
 		// no longer belongs to a trusted device.
@@ -740,12 +731,39 @@ func (s *deviceServer) RevokeDevice(ctx context.Context, req *pbdevice.RevokeDev
 		// replayed older declaration would then be accepted as a first one.
 		// A device that may no longer act is excluded by its trust state
 		// when it reports capabilities and when a negotiation is computed.
-		if s.kick != nil && len(bindings) > 0 {
+
+		// Access is blocked immediately, and the token binding is the
+		// fail-safe: while the binding exists, ParseToken resolves the token
+		// to this device and applies its trust state, so an unexpired token
+		// of a terminal device is refused instead of being accepted as a
+		// legacy unbound token. The binding is therefore only removed after
+		// the tokens were actually kicked.
+		bindings, err := s.store.TokensForDevice(ctx, userID, target.DeviceID)
+		if err != nil {
+			return nil, err
+		}
+		if len(bindings) > 0 {
 			tokens := make([]string, 0, len(bindings))
 			for _, b := range bindings {
 				tokens = append(tokens, b.Token)
 			}
-			if err := s.kick.KickTokens(ctx, tokens); err != nil {
+			if s.kick == nil {
+				// No kicker is wired (the auth connection was unavailable at
+				// start): the tokens are not marked as kicked in the auth
+				// token map, and the binding is kept so ParseToken keeps
+				// resolving them to the device trust state. Record the gap
+				// instead of reporting the tokens as invalidated.
+				log.ZWarn(ctx, "no token kicker is wired; the token binding is kept so ParseToken keeps resolving the tokens to the device trust state",
+					nil, "userID", userID, "deviceID", target.DeviceID, "tokenCount", len(tokens))
+			} else if err := s.kick.KickTokens(ctx, tokens); err != nil {
+				// The binding is kept on purpose: deleting it after a failed
+				// kick would turn the still-live tokens into unbound legacy
+				// tokens that ParseToken accepts. Keeping it keeps the device
+				// trust state as the gate for these tokens.
+				log.ZError(ctx, "kicking the tokens of the device failed; the token binding is kept so ParseToken keeps resolving the tokens to the device trust state",
+					err, "userID", userID, "deviceID", target.DeviceID, "tokenCount", len(tokens))
+				return nil, err
+			} else if err := s.store.DeleteTokenBindings(ctx, userID, target.DeviceID); err != nil {
 				return nil, err
 			}
 		}

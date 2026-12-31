@@ -219,6 +219,27 @@ func (k *recordingKicker) snapshot() []string {
 	return append([]string(nil), k.calls...)
 }
 
+// failingKicker is the TokenKicker of a deployment whose auth domain cannot be
+// reached: every kick fails. It counts its calls so a test can assert that no
+// retry kicked an already terminal device.
+type failingKicker struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (k *failingKicker) KickTokens(ctx context.Context, tokens []string) error {
+	k.mu.Lock()
+	k.calls++
+	k.mu.Unlock()
+	return errors.New("the auth domain is unavailable")
+}
+
+func (k *failingKicker) callCount() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.calls
+}
+
 // fakeUserServer answers the account lookup GetUserToken performs. Every
 // listed account is an ordinary user (appMangerLevel 0).
 type fakeUserServer struct {
@@ -267,7 +288,10 @@ func callAs(userID string) context.Context {
 	return metadata.AppendToOutgoingContext(context.Background(), chainOpHeader, userID)
 }
 
-func newAuthChainEnv(t *testing.T, store e2eestore.Store) *authChainEnv {
+// newAuthChainEnv builds the in-process auth + E2EE chain. The optional opts
+// adjust the E2EE configuration (for example to unwire or replace the token
+// kicker) before the services start.
+func newAuthChainEnv(t *testing.T, store e2eestore.Store, opts ...func(*e2ee.Config)) *authChainEnv {
 	t.Helper()
 
 	db := newFakeAuthDatabase(chainSecret)
@@ -308,6 +332,9 @@ func newAuthChainEnv(t *testing.T, store e2eestore.Store) *authChainEnv {
 		Share:       config.Share{TenantID: chainTenant},
 		Store:       store,
 		TokenKicker: kicker,
+	}
+	for _, opt := range opts {
+		opt(e2eeCfg)
 	}
 	if err := e2ee.Start(context.Background(), e2eeCfg, nil, server); err != nil {
 		_ = lis.Close()
@@ -811,6 +838,137 @@ func TestParseTokenRefusesBoundTokenOnceDeviceIsTerminal(t *testing.T) {
 				t.Fatalf("another device of the account lost its binding: (deviceBound=%v, deviceID=%s)", ownerResp.DeviceBound, ownerResp.DeviceID)
 			}
 		})
+	}
+}
+
+// revocationFailClosedEnv is the shared setup of the fail-closed revocation
+// paths: an owner and a second trusted device, each holding an unexpired bound
+// token.
+func revocationFailClosedEnv(t *testing.T, opts ...func(*e2ee.Config)) (*authChainEnv, *chainDevice, *chainDevice, string, string) {
+	t.Helper()
+	env := newAuthChainEnv(t, e2eestore.NewMemory(), opts...)
+	owner := newChainDevice(chainUserID, "device-owner", 1, pbdevice.DevicePlatform_DEVICE_PLATFORM_ANDROID, constant.AndroidPlatformID)
+	victim := newChainDevice(chainUserID, "device-victim", 2, pbdevice.DevicePlatform_DEVICE_PLATFORM_ANDROID, constant.AndroidPlatformID)
+	env.registerFirst(owner)
+	env.registerTrusted(owner, victim)
+	ownerToken := env.getUserToken(owner, constant.AndroidPlatformID)
+	victimToken := env.getUserToken(victim, constant.AndroidPlatformID)
+	if before := env.mustParse(victimToken); !before.DeviceBound || before.DeviceID != victim.deviceID {
+		t.Fatalf("precondition failed: token binding = (deviceBound=%v, deviceID=%s)", before.DeviceBound, before.DeviceID)
+	}
+	return env, owner, victim, ownerToken, victimToken
+}
+
+// requireKeptRevokedBinding asserts the fail-safe state after a revocation
+// whose tokens were not kicked: the device is terminal, its token binding is
+// kept so ParseToken resolves the token to the device, the auth token map
+// still holds the token as NormalToken, and ParseToken refuses it through the
+// device state instead of treating it as an unbound legacy token.
+func requireKeptRevokedBinding(t *testing.T, env *authChainEnv, victim *chainDevice, victimToken string) {
+	t.Helper()
+	device, err := env.store.GetDevice(context.Background(), chainUserID, victim.deviceID)
+	if err != nil {
+		t.Fatalf("GetDevice: %v", err)
+	}
+	if device.TrustState != e2eestore.TrustStateRevoked || !device.TrustState.IsTerminal() {
+		t.Fatalf("device state = %v, want terminal REVOKED", device.TrustState)
+	}
+	bindings, err := env.store.TokensForDevice(context.Background(), chainUserID, victim.deviceID)
+	if err != nil {
+		t.Fatalf("TokensForDevice: %v", err)
+	}
+	if len(bindings) != 1 || bindings[0].Token != victimToken {
+		t.Fatalf("token bindings = %d, want the single kept binding of the revoked device", len(bindings))
+	}
+	claims := env.tokenClaims(victimToken)
+	if !claims.ExpiresAt.Time.After(time.Now()) {
+		t.Fatal("precondition failed: the token must still be unexpired")
+	}
+	if bound, err := env.store.DeviceForToken(context.Background(), chainUserID, constant.AndroidPlatformID, claims.ID); err != nil || bound != victim.deviceID {
+		t.Fatalf("the kept binding must still resolve the token to the device, got (%s, %v)", bound, err)
+	}
+	if state, ok := env.db.tokenState(chainUserID, int(constant.AndroidPlatformID), victimToken); !ok || state != constant.NormalToken {
+		t.Fatalf("auth token map state = (%d, %v), want (NormalToken, true)", state, ok)
+	}
+	_, err = env.parseToken(victimToken)
+	requireChainErrorCode(t, err, servererrs.NoPermissionError, "ParseToken of a revoked device token that was not kicked")
+}
+
+// TestRevokedDeviceTokenIsRejectedWithoutTokenKicker pins the fail-closed
+// ordering of RevokeDevice when no token kicker is wired (the auth connection
+// was unavailable at startup): the binding is kept, so the unexpired token is
+// refused through the revoked device state instead of being accepted as an
+// unbound legacy token.
+func TestRevokedDeviceTokenIsRejectedWithoutTokenKicker(t *testing.T) {
+	env, owner, victim, ownerToken, victimToken := revocationFailClosedEnv(t, func(cfg *e2ee.Config) {
+		cfg.TokenKicker = nil
+	})
+	if _, err := env.revoke(owner, victim.deviceID, true, "lost"); err != nil {
+		t.Fatalf("RevokeDevice without a token kicker must still apply the revocation (code %d)", chainErrorCode(err))
+	}
+	requireKeptRevokedBinding(t, env, victim, victimToken)
+
+	// Another device of the account is not affected.
+	ownerResp := env.mustParse(ownerToken)
+	if !ownerResp.DeviceBound || ownerResp.DeviceID != owner.deviceID {
+		t.Fatalf("owner token binding = (deviceBound=%v, deviceID=%s), want (true, %s)", ownerResp.DeviceBound, ownerResp.DeviceID, owner.deviceID)
+	}
+}
+
+// TestRevokedDeviceTokenIsRejectedWhenTokenKickFails pins the same fail-closed
+// state when the kicker is wired but the auth domain rejects the kick: the
+// failure is reported, the binding is kept, and the unexpired token is still
+// refused by ParseToken.
+func TestRevokedDeviceTokenIsRejectedWhenTokenKickFails(t *testing.T) {
+	kicker := &failingKicker{}
+	env, owner, victim, ownerToken, victimToken := revocationFailClosedEnv(t, func(cfg *e2ee.Config) {
+		cfg.TokenKicker = kicker
+	})
+	if _, err := env.revoke(owner, victim.deviceID, true, "lost"); err == nil {
+		t.Fatal("a failed token kick must be reported to the caller")
+	}
+	if got := kicker.callCount(); got != 1 {
+		t.Fatalf("kick calls = %d, want 1", got)
+	}
+	requireKeptRevokedBinding(t, env, victim, victimToken)
+
+	ownerResp := env.mustParse(ownerToken)
+	if !ownerResp.DeviceBound || ownerResp.DeviceID != owner.deviceID {
+		t.Fatalf("owner token binding = (deviceBound=%v, deviceID=%s), want (true, %s)", ownerResp.DeviceBound, ownerResp.DeviceID, owner.deviceID)
+	}
+}
+
+// TestRetriedRevocationOfTerminalDeviceStillRejectsToken pins the retry path:
+// after a failed kick the device is already terminal, so a retried
+// RevokeDevice skips the terminal target and never kicks again. The kept
+// binding keeps the unexpired token refused by ParseToken instead of leaving
+// it usable.
+func TestRetriedRevocationOfTerminalDeviceStillRejectsToken(t *testing.T) {
+	kicker := &failingKicker{}
+	env, owner, victim, ownerToken, victimToken := revocationFailClosedEnv(t, func(cfg *e2ee.Config) {
+		cfg.TokenKicker = kicker
+	})
+	if _, err := env.revoke(owner, victim.deviceID, true, "lost"); err == nil {
+		t.Fatal("a failed token kick must be reported to the caller")
+	}
+
+	// Retry: the revoked state was already persisted, so the target is
+	// terminal and skipped; the call succeeds now.
+	retryResp, err := env.revoke(owner, victim.deviceID, true, "lost")
+	if err != nil {
+		t.Fatalf("the retry of an already revoked device must not fail (code %d)", chainErrorCode(err))
+	}
+	if retryResp.Notice == nil || !retryResp.Notice.RevokesTrust {
+		t.Fatalf("retry notice = %+v, want a trust revocation notice", retryResp.Notice)
+	}
+	if got := kicker.callCount(); got != 1 {
+		t.Fatalf("a terminal device must be skipped on retry; kick calls = %d, want 1", got)
+	}
+	requireKeptRevokedBinding(t, env, victim, victimToken)
+
+	ownerResp := env.mustParse(ownerToken)
+	if !ownerResp.DeviceBound || ownerResp.DeviceID != owner.deviceID {
+		t.Fatalf("owner token binding = (deviceBound=%v, deviceID=%s), want (true, %s)", ownerResp.DeviceBound, ownerResp.DeviceID, owner.deviceID)
 	}
 }
 
