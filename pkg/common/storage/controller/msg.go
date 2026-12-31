@@ -653,22 +653,22 @@ func (db *commonMsgDatabase) RangeGroupSendCount(ctx context.Context, start time
 }
 
 func (db *commonMsgDatabase) SearchMessage(ctx context.Context, req *pbmsg.SearchMessageReq) (total int64, msgData []*pbmsg.SearchedMsgData, err error) {
-	var totalMsgs []*pbmsg.SearchedMsgData
 	total, msgs, err := db.msgDocDatabase.SearchMessage(ctx, req)
 	if err != nil {
 		return 0, nil, err
 	}
+	totalMsgs := make([]*pbmsg.SearchedMsgData, 0, len(msgs))
 	for _, msg := range msgs {
-		if msg.IsRead {
-			msg.Msg.IsRead = true
+		searched, err := searchedMsgData(msg)
+		if err != nil {
+			// Fail closed: a revoked message whose notification cannot be built
+			// must never be returned with its original content.
+			return 0, nil, err
 		}
-		searchedMsgData := &pbmsg.SearchedMsgData{MsgData: convert.MsgDB2Pb(msg.Msg)}
-
-		if msg.Revoke != nil {
-			searchedMsgData.IsRevoked = true
+		if searched == nil {
+			continue
 		}
-
-		totalMsgs = append(totalMsgs, searchedMsgData)
+		totalMsgs = append(totalMsgs, searched)
 	}
 	return total, totalMsgs, nil
 }
@@ -689,7 +689,13 @@ func (db *commonMsgDatabase) FindOneByDocIDs(ctx context.Context, conversationID
 		}
 
 		index := db.msgTable.GetMsgIndex(seq)
-		totalMsgs[conversationID] = convert.MsgDB2Pb(msgs.Msg[index].Msg)
+		msgData, err := msgDataFromDoc(msgs, index)
+		if err != nil {
+			// Fail closed: a revoked summary must never be returned with its
+			// original content.
+			return nil, err
+		}
+		totalMsgs[conversationID] = msgData
 	}
 	return totalMsgs, nil
 }
@@ -754,38 +760,88 @@ func (db *commonMsgDatabase) handlerDeleteAndRevoked(ctx context.Context, userID
 			msg.Msg.Content = ""
 			msg.Msg.Status = constant.MsgDeleted
 		}
-		if msg.Revoke == nil {
-			continue
+		if _, err := applyRevoke(msg); err != nil {
+			// The original content has already been blanked, so a failure never
+			// leaves a revoked message readable. The message itself is never
+			// logged: it still carries the revoked content.
+			log.ZWarn(ctx, "handlerDeleteAndRevoked applyRevoke", err, "seq", msg.Msg.Seq)
 		}
-		msg.Msg.ContentType = constant.MsgRevokeNotification
-		revokeContent := sdkws.MessageRevokedContent{
-			RevokerID:                   msg.Revoke.UserID,
-			RevokerRole:                 msg.Revoke.Role,
-			ClientMsgID:                 msg.Msg.ClientMsgID,
-			RevokerNickname:             msg.Revoke.Nickname,
-			RevokeTime:                  msg.Revoke.Time,
-			SourceMessageSendTime:       msg.Msg.SendTime,
-			SourceMessageSendID:         msg.Msg.SendID,
-			SourceMessageSenderNickname: msg.Msg.SenderNickname,
-			SessionType:                 msg.Msg.SessionType,
-			Seq:                         msg.Msg.Seq,
-			Ex:                          msg.Msg.Ex,
-		}
-		data, err := jsonutil.JsonMarshal(&revokeContent)
-		if err != nil {
-			log.ZWarn(ctx, "handlerDeleteAndRevoked JsonMarshal MessageRevokedContent", err, "msg", msg)
-			continue
-		}
-		elem := sdkws.NotificationElem{
-			Detail: string(data),
-		}
-		content, err := jsonutil.JsonMarshal(&elem)
-		if err != nil {
-			log.ZWarn(ctx, "handlerDeleteAndRevoked JsonMarshal NotificationElem", err, "msg", msg)
-			continue
-		}
-		msg.Msg.Content = string(content)
 	}
+}
+
+// applyRevoke replaces the content of a revoked message with the revocation
+// notification and reports whether the message was revoked.
+//
+// It never leaves the original content readable: the content type and the
+// content are replaced before the notification is built, so a failure to
+// build it blanks the content and returns an error instead of disclosing it.
+func applyRevoke(msg *model.MsgInfoModel) (bool, error) {
+	if msg == nil || msg.Msg == nil || msg.Revoke == nil {
+		return false, nil
+	}
+	msg.Msg.ContentType = constant.MsgRevokeNotification
+	msg.Msg.Content = ""
+	revokeContent := sdkws.MessageRevokedContent{
+		RevokerID:                   msg.Revoke.UserID,
+		RevokerRole:                 msg.Revoke.Role,
+		ClientMsgID:                 msg.Msg.ClientMsgID,
+		RevokerNickname:             msg.Revoke.Nickname,
+		RevokeTime:                  msg.Revoke.Time,
+		SourceMessageSendTime:       msg.Msg.SendTime,
+		SourceMessageSendID:         msg.Msg.SendID,
+		SourceMessageSenderNickname: msg.Msg.SenderNickname,
+		SessionType:                 msg.Msg.SessionType,
+		Seq:                         msg.Msg.Seq,
+		Ex:                          msg.Msg.Ex,
+	}
+	data, err := jsonutil.JsonMarshal(&revokeContent)
+	if err != nil {
+		return true, err
+	}
+	elem := sdkws.NotificationElem{
+		Detail: string(data),
+	}
+	content, err := jsonutil.JsonMarshal(&elem)
+	if err != nil {
+		return true, err
+	}
+	msg.Msg.Content = string(content)
+	return true, nil
+}
+
+// searchedMsgData converts one searched message. An administrative search
+// has no user view of its own, but a revoked message must not expose its
+// original content here either: the revocation notification replaces it and
+// the record is marked revoked.
+func searchedMsgData(msg *model.MsgInfoModel) (*pbmsg.SearchedMsgData, error) {
+	if msg == nil || msg.Msg == nil {
+		return nil, nil
+	}
+	if msg.IsRead {
+		msg.Msg.IsRead = true
+	}
+	revoked, err := applyRevoke(msg)
+	if err != nil {
+		return nil, err
+	}
+	return &pbmsg.SearchedMsgData{MsgData: convert.MsgDB2Pb(msg.Msg), IsRevoked: revoked}, nil
+}
+
+// msgDataFromDoc converts the message at index of a message document. The
+// conversation summary is a read path too, so a revoked message must not
+// expose its original content here either.
+func msgDataFromDoc(doc *model.MsgDocModel, index int64) (*sdkws.MsgData, error) {
+	if doc == nil || index < 0 || index >= int64(len(doc.Msg)) {
+		return nil, nil
+	}
+	info := doc.Msg[index]
+	if info == nil || info.Msg == nil {
+		return nil, nil
+	}
+	if _, err := applyRevoke(info); err != nil {
+		return nil, err
+	}
+	return convert.MsgDB2Pb(info.Msg), nil
 }
 
 func (db *commonMsgDatabase) handlerQuote(ctx context.Context, userID, conversationID string, msgs []*model.MsgInfoModel) {
