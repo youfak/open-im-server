@@ -52,7 +52,6 @@ type Req struct {
 func (r *Req) String() string {
 	var tReq Req
 	tReq.ReqIdentifier = r.ReqIdentifier
-	tReq.Token = r.Token
 	tReq.SendID = r.SendID
 	tReq.OperationID = r.OperationID
 	tReq.MsgIncr = r.MsgIncr

@@ -167,7 +167,7 @@ func (c *Client) handleMessage(message []byte) error {
 	}
 
 	if binaryReq.SendID != c.UserID {
-		return errs.New("exception conn userID not same to req userID", "binaryReq", binaryReq.String())
+		return errs.New("exception conn userID not same to req userID", logsafe.Join([]any{"reqIdentifier", binaryReq.ReqIdentifier, "sendID", binaryReq.SendID, "operationID", binaryReq.OperationID, "msgIncr", binaryReq.MsgIncr}, logsafe.SecretFields("token", binaryReq.Token))...)
 	}
 
 	ctx := mcontext.WithMustInfoCtx(
