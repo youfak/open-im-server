@@ -156,7 +156,7 @@ func (st *StressTest) PostRequest(ctx context.Context, url string, reqbody any) 
 	}
 
 	if baseResp.ErrCode != 0 {
-		err = fmt.Errorf(baseResp.ErrMsg)
+		err = fmt.Errorf("%s", baseResp.ErrMsg)
 		log.ZError(ctx, "Failed to send request", fmt.Errorf("request failed with errCode %d", baseResp.ErrCode), logsafe.Join([]any{"url", url, "errCode", baseResp.ErrCode, "errMsgPresent", baseResp.ErrMsg != ""}, logsafe.BytesLenFields("requestBytes", jsonBody), logsafe.BytesLenFields("responseBytes", respBody), logsafe.BytesLenFields("dataBytes", baseResp.Data))...)
 		return nil, err
 	}

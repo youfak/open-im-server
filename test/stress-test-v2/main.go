@@ -162,7 +162,7 @@ func (st *StressTest) PostRequest(ctx context.Context, url string, reqbody any) 
 	}
 
 	if baseResp.ErrCode != 0 {
-		err = fmt.Errorf(baseResp.ErrMsg)
+		err = fmt.Errorf("%s", baseResp.ErrMsg)
 		// log.ZError(ctx, "Failed to send request", err, "url", url, "reqbody", reqbody, "resp", baseResp)
 		return nil, err
 	}

@@ -504,7 +504,7 @@ func (g *NotificationSender) GroupApplicationRejectedNotification(ctx context.Co
 	}()
 	request, err := g.getGroupRequest(ctx, req.GroupID, req.FromUserID)
 	if err != nil {
-		log.ZError(ctx, "GroupApplicationAcceptedNotification getGroupRequest", err, logsafe.GroupApplicationResponseReqFields(req)...)
+		log.ZError(ctx, "GroupApplicationRejectedNotification getGroupRequest", err, logsafe.GroupApplicationResponseReqFields(req)...)
 		return
 	}
 	var group *sdkws.GroupInfo
