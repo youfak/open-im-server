@@ -414,6 +414,9 @@ func (s *deviceServer) FetchKeyPackage(ctx context.Context, req *pbdevice.FetchK
 		NowMs:             now,
 	})
 	if err != nil {
+		if errors.Is(err, e2eestore.ErrConflict) {
+			return nil, errs.ErrArgs.WrapMsg("the operation ID is already bound to another fetch")
+		}
 		return nil, err
 	}
 	if claimed == nil {
@@ -423,6 +426,12 @@ func (s *deviceServer) FetchKeyPackage(ctx context.Context, req *pbdevice.FetchK
 		log.ZInfo(ctx, "key package inventory exhausted", "userID", req.UserID, "deviceID", req.DeviceID,
 			"lowWatermark", lowWatermark)
 		return &pbdevice.FetchKeyPackageResp{Exhausted: true}, nil
+	}
+
+	// The store binds an operation ID to exactly one request. A package that
+	// does not belong to the requested target must never reach the caller.
+	if claimed.UserID != req.UserID || claimed.DeviceID != req.DeviceID {
+		return nil, errs.ErrInternalServer.WrapMsg("the claimed key package does not belong to the requested target")
 	}
 
 	return &pbdevice.FetchKeyPackageResp{

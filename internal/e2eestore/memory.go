@@ -40,9 +40,9 @@ type Memory struct {
 	packages   map[string]*KeyPackage
 	// capabilities holds the last accepted declaration of each device.
 	capabilities map[string]*CapabilityRecord
-	// claims maps a claim identity to the package key it took, so a retried
+	// claims maps a claim identity to what that claim took, so a retried
 	// operation returns the same package instead of consuming a second one.
-	claims map[string]string
+	claims map[string]claimRecord
 
 	sequence int64
 }
@@ -59,7 +59,7 @@ func NewMemory() *Memory {
 		logins:       make(map[string][]*LoginRecord),
 		packages:     make(map[string]*KeyPackage),
 		capabilities: make(map[string]*CapabilityRecord),
-		claims:       make(map[string]string),
+		claims:       make(map[string]claimRecord),
 	}
 }
 
@@ -446,6 +446,29 @@ func claimKey(requesterUserID, requesterDeviceID, operationID string) string {
 	return requesterUserID + keySep + requesterDeviceID + keySep + operationID
 }
 
+// claimRecord remembers what one claim identity already took. The request
+// fingerprint is kept next to the package key so a reused operation ID can be
+// told apart from an honest retry even after the package was deleted.
+type claimRecord struct {
+	packageKey     string
+	targetUserID   string
+	targetDeviceID string
+	protocol       string
+	cipherSuite    string
+	oneTime        bool
+}
+
+// matches reports whether c asks for exactly the material this record took.
+// An operation ID is signed for one target and one selection, so a reused
+// identity must never be answered with material of another target.
+func (r claimRecord) matches(c KeyPackageClaim) bool {
+	return r.targetUserID == c.TargetUserID &&
+		r.targetDeviceID == c.TargetDeviceID &&
+		r.protocol == c.Protocol &&
+		r.cipherSuite == c.CipherSuite &&
+		r.oneTime == c.OneTime
+}
+
 func cloneKeyPackage(p *KeyPackage) *KeyPackage {
 	if p == nil {
 		return nil
@@ -479,11 +502,17 @@ func (m *Memory) ClaimKeyPackage(ctx context.Context, c KeyPackageClaim) (*KeyPa
 	defer m.mu.Unlock()
 
 	identity := claimKey(c.RequesterUserID, c.RequesterDeviceID, c.OperationID)
-	if key, ok := m.claims[identity]; ok {
+	if record, ok := m.claims[identity]; ok {
+		// A reused operation ID that asks for another target or another
+		// selection must be refused instead of answered with material that
+		// belongs to a different request.
+		if !record.matches(c) {
+			return nil, 0, ErrConflict
+		}
 		// A retry of the same operation returns what that operation already
 		// took. When the package was deleted meanwhile, it returns nothing:
 		// a retry must never be served with different material.
-		p, exists := m.packages[key]
+		p, exists := m.packages[record.packageKey]
 		if !exists {
 			return nil, m.countAvailableLocked(c.TargetUserID, c.TargetDeviceID, c.NowMs), nil
 		}
@@ -517,7 +546,14 @@ func (m *Memory) ClaimKeyPackage(ctx context.Context, c KeyPackageClaim) (*KeyPa
 	candidate.ClaimedByUserID = c.RequesterUserID
 	candidate.ClaimedByDeviceID = c.RequesterDeviceID
 	candidate.ClaimedAt = c.NowMs
-	m.claims[identity] = candidateKey
+	m.claims[identity] = claimRecord{
+		packageKey:     candidateKey,
+		targetUserID:   c.TargetUserID,
+		targetDeviceID: c.TargetDeviceID,
+		protocol:       c.Protocol,
+		cipherSuite:    c.CipherSuite,
+		oneTime:        c.OneTime,
+	}
 
 	return cloneKeyPackage(candidate), m.countAvailableLocked(c.TargetUserID, c.TargetDeviceID, c.NowMs), nil
 }

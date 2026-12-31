@@ -452,6 +452,11 @@ type Store interface {
 	//   - A repeated claim with the same (requester user, requester device,
 	//     operation ID) returns the package that claim already took, so a lost
 	//     response can be retried safely. It must never pick a second package.
+	//   - That retry rule is bound to the whole request, not only to the
+	//     requester. When a claim identity already exists for another target or
+	//     another selection (protocol, cipher suite, one-time), the call must be
+	//     refused with ErrConflict and must never return a package that belongs
+	//     to another target: an operation ID is signed for exactly one fetch.
 	//   - Two different claims must never receive the same package.
 	//   - An expired package must never be handed out.
 	//   - A claimed package must never return to the pool, whether or not the

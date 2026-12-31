@@ -1134,6 +1134,9 @@ func (m *Mongo) ClaimKeyPackage(ctx context.Context, c KeyPackageClaim) (*KeyPac
 		return nil, 0, err
 	}
 	if existing != nil {
+		if !claimAnswers(existing, c) {
+			return nil, 0, ErrConflict
+		}
 		count, countErr := m.CountAvailableKeyPackages(ctx, c.TargetUserID, c.TargetDeviceID, c.NowMs)
 		if countErr != nil {
 			return nil, 0, countErr
@@ -1182,6 +1185,9 @@ func (m *Mongo) ClaimKeyPackage(ctx context.Context, c KeyPackageClaim) (*KeyPac
 		if existing == nil {
 			return nil, 0, wrapStoreError("claim key package", err)
 		}
+		if !claimAnswers(existing, c) {
+			return nil, 0, ErrConflict
+		}
 		count, countErr := m.CountAvailableKeyPackages(ctx, c.TargetUserID, c.TargetDeviceID, c.NowMs)
 		if countErr != nil {
 			return nil, 0, countErr
@@ -1189,6 +1195,18 @@ func (m *Mongo) ClaimKeyPackage(ctx context.Context, c KeyPackageClaim) (*KeyPac
 		return docToKeyPackage(existing), count, nil
 	}
 	return nil, 0, wrapStoreError("claim key package", err)
+}
+
+// claimAnswers reports whether an already claimed package answers exactly
+// this request. The claim identity alone is not enough: an operation ID is
+// signed for one target and one selection, so a reused identity must never be
+// served with material that belongs to another target.
+func claimAnswers(doc *keyPackageDoc, c KeyPackageClaim) bool {
+	return doc.UserID == c.TargetUserID &&
+		doc.DeviceID == c.TargetDeviceID &&
+		doc.Protocol == c.Protocol &&
+		doc.CipherSuite == c.CipherSuite &&
+		doc.OneTime == c.OneTime
 }
 
 func (m *Mongo) findClaimedKeyPackageDoc(ctx context.Context, c KeyPackageClaim) (*keyPackageDoc, error) {
