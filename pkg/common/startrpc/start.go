@@ -64,7 +64,7 @@ func Start[T any](ctx context.Context, disc *conf.Discovery, circuitBreakerConfi
 
 	options = append(options,
 		grpcsrv.GrpcServerMetadataContext(),
-		grpcsrv.GrpcServerErrorConvert(),
+		ServerErrorConvert(),
 		ServerLogger(),
 		grpcsrv.GrpcServerRequestValidate(),
 		grpcsrv.GrpcServerPanicCapture(),
@@ -152,7 +152,7 @@ func Start[T any](ctx context.Context, disc *conf.Discovery, circuitBreakerConfi
 
 		ClientLogger(),
 		grpccli.GrpcClientContext(),
-		grpccli.GrpcClientErrorConvert(),
+		ClientErrorConvert(),
 	)
 	if len(clientOptions) > 0 {
 		client.AddOption(clientOptions...)
