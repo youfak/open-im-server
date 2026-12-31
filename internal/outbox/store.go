@@ -30,11 +30,13 @@
 // can re-drive. Publishing itself is not deduplicated: a crash between the
 // publish and the mark can publish the same envelope twice, and what absorbs
 // that is the consumer side, which must be idempotent on the record this
-// package delivers (ADR 0032 section 5.1). The outbox stores the E2EE
-// ciphertext envelope and the metadata of the task, and nothing else: no
-// plaintext, no key material, no acceptance time and no server message ID.
-// The acceptance time and the server message ID stay in the acceptance ledger,
-// which is the only authority for them (DEC-35).
+// package delivers (ADR 0032 section 5.1). The outbox stores a versioned,
+// whitelist-only delivery envelope (the E2EE ciphertext field and the routing
+// metadata of the task) and nothing else: no plaintext body, no ex or
+// attachedInfo passthrough, no offline push text, no key material, no
+// acceptance time and no server message ID (DEC-39). The acceptance time and
+// the server message ID stay in the acceptance ledger, which is the only
+// authority for them (DEC-35).
 //
 // The envelope is temporary: it is removed the moment a task leaves the pending
 // state, so a finished task keeps no ciphertext (ADR 0032 section 10.1).
@@ -84,9 +86,19 @@ var (
 )
 
 const (
-	// MaxEnvelopeBytes is the largest ciphertext envelope one task may carry.
-	// A larger envelope is refused instead of being truncated: a truncated
-	// envelope would be published as a different message.
+	// MaxEnvelopeBytes is the largest encoded envelope one task may carry,
+	// header and whitelist metadata included. A larger envelope is refused
+	// instead of being truncated: a truncated envelope would be published as a
+	// different message.
+	//
+	// The limit was kept at 4 MiB after checking the surrounding limits instead
+	// of tightening it blindly: the gRPC default receive limit is 4 MiB, the
+	// server configures requestMaxBodySize to 8 MiB (config/share.yml), and the
+	// E2EE module's own configurable envelope limit defaults to 1 MiB
+	// (config/openim-rpc-e2ee.yml maxEnvelopeBytes). A smaller constant could
+	// reject a valid envelope of a deployment that raised its E2EE limit. The
+	// metadata is bounded separately by the per-field limits of Envelope, so
+	// the ciphertext payload gets nearly the whole budget.
 	MaxEnvelopeBytes = 4 << 20
 	// MaxLastErrorBytes bounds the diagnostic text a retry may record.
 	MaxLastErrorBytes = 1024
@@ -117,12 +129,13 @@ const (
 type Task struct {
 	Key Key
 
-	// Envelope is the E2EE ciphertext envelope. It is empty as soon as the task
-	// is published or cancelled.
-	Envelope []byte
-	// EnvelopeDigest is the lower case hex SHA-256 digest of Envelope. It is
-	// computed by the outbox, never supplied by the caller, and it is what the
-	// acceptance ledger compares.
+	// Envelope is the versioned, whitelist-only delivery payload (envelope.go).
+	// It is zero as soon as the task is published or cancelled.
+	Envelope Envelope
+	// EnvelopeDigest is the lower case hex SHA-256 digest of the canonical
+	// encoding of Envelope (Envelope.Encode). It is computed by the outbox,
+	// never supplied by the caller, and it is what the acceptance ledger
+	// compares.
 	EnvelopeDigest string
 
 	State State
@@ -158,9 +171,10 @@ type Task struct {
 // EnqueueRequest is one attempt to make a delivery durable.
 type EnqueueRequest struct {
 	Key Key
-	// Envelope is the ciphertext envelope that must be delivered. The caller
-	// never supplies its digest.
-	Envelope []byte
+	// Envelope is the whitelist-only delivery envelope that must be delivered.
+	// It is validated fail closed before anything is written, and its SendID
+	// and ClientMsgID must equal Key. The caller never supplies its digest.
+	Envelope Envelope
 	// NowMs is the server clock in milliseconds.
 	NowMs int64
 }
@@ -189,8 +203,11 @@ type Outbox interface {
 	//   - A finished task is never made pending again: an attempt for a key
 	//     whose task was published or cancelled returns that task with Created
 	//     false.
-	//   - A malformed request, an empty envelope and an envelope larger than
-	//     MaxEnvelopeBytes are refused with ErrInvalidRequest and write nothing.
+	//   - A malformed request and an invalid envelope are refused with
+	//     ErrInvalidRequest and write nothing. An envelope is invalid when it
+	//     declares an unknown version, carries an empty ciphertext, a forbidden
+	//     field or option, a missing or mismatched identity, or an encoding
+	//     larger than MaxEnvelopeBytes.
 	//   - Two concurrent attempts of the same key produce exactly one task.
 	Enqueue(ctx context.Context, req EnqueueRequest) (*EnqueueResult, error)
 

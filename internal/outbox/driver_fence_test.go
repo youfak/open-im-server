@@ -22,7 +22,6 @@ package outbox
 // actually did.
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -80,7 +79,7 @@ func TestPublishStartFenceRefusesAnOldHolderAndLetsTheNewHolderPublish(t *testin
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 	box.key = key
 
 	res, err := driver.Submit(context.Background(), SubmitRequest{Key: key, Envelope: envelope, NowMs: 1000})
@@ -94,8 +93,8 @@ func TestPublishStartFenceRefusesAnOldHolderAndLetsTheNewHolderPublish(t *testin
 		t.Fatalf("a fenced out attempt must not publish, got %d deliveries", publisher.count())
 	}
 	task := mustGet(t, box, key)
-	if task.State != StatePending || !bytes.Equal(task.Envelope, envelope) {
-		t.Fatalf("the task must stay pending with its envelope, got %q/%d", task.State, len(task.Envelope))
+	if task.State != StatePending || !task.Envelope.Equal(envelope) {
+		t.Fatalf("the task must stay pending with its envelope, got %q/%d", task.State, len(task.Envelope.Ciphertext))
 	}
 	if task.PublishStartedAt != 0 {
 		t.Fatalf("the refused attempt must not record a publish start, got %d", task.PublishStartedAt)
@@ -117,8 +116,8 @@ func TestPublishStartFenceRefusesAnOldHolderAndLetsTheNewHolderPublish(t *testin
 		t.Fatalf("the envelope must be published once by the new holder, got %d", publisher.count())
 	}
 	task = mustGet(t, box, key)
-	if task.State != StatePublished || len(task.Envelope) != 0 {
-		t.Fatalf("the published task must lose its envelope, got %q/%d", task.State, len(task.Envelope))
+	if task.State != StatePublished || !task.Envelope.IsZero() {
+		t.Fatalf("the published task must lose its envelope, got %q/%d", task.State, len(task.Envelope.Ciphertext))
 	}
 	if task.PublishStartedAt != 11000 {
 		t.Fatalf("the new holder must record its publish start, got %d", task.PublishStartedAt)
@@ -144,7 +143,7 @@ func TestMarkPublishStartedFailurePublishesNothing(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 	res, err := driver.Submit(context.Background(), SubmitRequest{Key: key, Envelope: envelope, NowMs: 1000})
 	if err == nil {
 		t.Fatalf("a publish start that cannot be recorded must be reported")
@@ -156,8 +155,8 @@ func TestMarkPublishStartedFailurePublishesNothing(t *testing.T) {
 		t.Fatalf("nothing may be published after a failed publish start, got %d", publisher.count())
 	}
 	task := mustGet(t, base, key)
-	if task.State != StatePending || !bytes.Equal(task.Envelope, envelope) || task.PublishStartedAt != 0 {
-		t.Fatalf("the task must stay pending with its envelope and no publish start, got %q/%d/%d", task.State, len(task.Envelope), task.PublishStartedAt)
+	if task.State != StatePending || !task.Envelope.Equal(envelope) || task.PublishStartedAt != 0 {
+		t.Fatalf("the task must stay pending with its envelope and no publish start, got %q/%d/%d", task.State, len(task.Envelope.Ciphertext), task.PublishStartedAt)
 	}
 }
 
@@ -170,7 +169,7 @@ func TestCancelReportsCancelledAndAlreadyCancelled(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 	mustEnqueue(t, box, key, envelope, 1000)
 
 	outcome, err := driver.Cancel(context.Background(), key, 1500, "deleted")
@@ -181,8 +180,8 @@ func TestCancelReportsCancelledAndAlreadyCancelled(t *testing.T) {
 		t.Fatalf("a task that never began publishing must report CancelOutcomeCancelled, got %d", outcome)
 	}
 	task := mustGet(t, box, key)
-	if task.State != StateCancelled || len(task.Envelope) != 0 || task.CancelReason != "deleted" || task.CancelledAt != 1500 {
-		t.Fatalf("the cancelled task must lose its envelope and keep its reason, got %q/%d/%q/%d", task.State, len(task.Envelope), task.CancelReason, task.CancelledAt)
+	if task.State != StateCancelled || !task.Envelope.IsZero() || task.CancelReason != "deleted" || task.CancelledAt != 1500 {
+		t.Fatalf("the cancelled task must lose its envelope and keep its reason, got %q/%d/%q/%d", task.State, len(task.Envelope.Ciphertext), task.CancelReason, task.CancelledAt)
 	}
 
 	outcome, err = driver.Cancel(context.Background(), key, 2500, "again")
@@ -210,7 +209,7 @@ func TestCancelReportsNotPendingForAPublishedTask(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 	if _, err := driver.Submit(context.Background(), SubmitRequest{Key: key, Envelope: envelope, NowMs: 1000}); err != nil {
 		t.Fatalf("submit: %v", err)
 	}
@@ -235,7 +234,7 @@ func TestCancelReportsLeaseHeldWhileAnotherAttemptHoldsTheLease(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 	done := make(chan struct{})
 	var submitErr error
 	go func() {
@@ -252,8 +251,8 @@ func TestCancelReportsLeaseHeldWhileAnotherAttemptHoldsTheLease(t *testing.T) {
 		t.Fatalf("a refused cancellation must not report an outcome, got %d", outcome)
 	}
 	task := mustGet(t, box, key)
-	if task.State != StatePending || !bytes.Equal(task.Envelope, envelope) {
-		t.Fatalf("a refused cancellation must leave the task and its ciphertext alone, got %q/%d", task.State, len(task.Envelope))
+	if task.State != StatePending || !task.Envelope.Equal(envelope) {
+		t.Fatalf("a refused cancellation must leave the task and its ciphertext alone, got %q/%d", task.State, len(task.Envelope.Ciphertext))
 	}
 
 	publisher.unblock()
@@ -277,7 +276,7 @@ func TestCancelReportsDeliveryPossibleForAnInFlightPublish(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 
 	type outcome struct {
 		res *SubmitResult
@@ -300,8 +299,8 @@ func TestCancelReportsDeliveryPossibleForAnInFlightPublish(t *testing.T) {
 		t.Fatalf("a cancellation after a publish attempt began must report CancelOutcomeDeliveryPossible, got %d", cancelOutcome)
 	}
 	task := mustGet(t, box, key)
-	if task.State != StateCancelled || len(task.Envelope) != 0 {
-		t.Fatalf("the cancelled task must lose its envelope, got %q/%d", task.State, len(task.Envelope))
+	if task.State != StateCancelled || !task.Envelope.IsZero() {
+		t.Fatalf("the cancelled task must lose its envelope, got %q/%d", task.State, len(task.Envelope.Ciphertext))
 	}
 	if task.PublishStartedAt != 1000 {
 		t.Fatalf("the publish start of the attempt must be kept, got %d", task.PublishStartedAt)
@@ -318,8 +317,8 @@ func TestCancelReportsDeliveryPossibleForAnInFlightPublish(t *testing.T) {
 	if publisher.count() != 1 {
 		t.Fatalf("the in-flight publish is the delivery that may have happened, got %d", publisher.count())
 	}
-	if task := mustGet(t, box, key); task.State != StateCancelled || len(task.Envelope) != 0 {
-		t.Fatalf("the cancelled task must stay cancelled without ciphertext, got %q/%d", task.State, len(task.Envelope))
+	if task := mustGet(t, box, key); task.State != StateCancelled || !task.Envelope.IsZero() {
+		t.Fatalf("the cancelled task must stay cancelled without ciphertext, got %q/%d", task.State, len(task.Envelope.Ciphertext))
 	}
 }
 
@@ -357,7 +356,7 @@ func TestCancelRereadsTheTaskAfterTakingTheLease(t *testing.T) {
 	publisher := &recordingPublisher{}
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
-	mustEnqueue(t, box, key, []byte("ciphertext-1"), 1000)
+	mustEnqueue(t, box, key, testEnvelopeFor(key, "ciphertext-1"), 1000)
 	mustAcquire(t, base, key, "prior/token", 1000, 500) // expires at 1500
 
 	outcome, err := driver.Cancel(context.Background(), key, 2000, "deleted")
@@ -368,8 +367,8 @@ func TestCancelRereadsTheTaskAfterTakingTheLease(t *testing.T) {
 		t.Fatalf("a publish start recorded between the snapshot and the lease must be seen, got %d", outcome)
 	}
 	task := mustGet(t, base, key)
-	if task.State != StateCancelled || task.PublishStartedAt != 1500 || len(task.Envelope) != 0 {
-		t.Fatalf("the cancelled task must keep the publish start and lose its envelope, got %q/%d/%d", task.State, task.PublishStartedAt, len(task.Envelope))
+	if task.State != StateCancelled || task.PublishStartedAt != 1500 || !task.Envelope.IsZero() {
+		t.Fatalf("the cancelled task must keep the publish start and lose its envelope, got %q/%d/%d", task.State, task.PublishStartedAt, len(task.Envelope.Ciphertext))
 	}
 }
 
@@ -395,7 +394,7 @@ func TestRecoverCountsAFailedTerminalWriteAsFailed(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 	mustEnqueue(t, box, key, envelope, 1000)
 
 	report, err := driver.Recover(context.Background(), 1000, 10)
@@ -411,8 +410,8 @@ func TestRecoverCountsAFailedTerminalWriteAsFailed(t *testing.T) {
 		t.Fatalf("the publish did happen once, got %d", publisher.count())
 	}
 	task := mustGet(t, base, key)
-	if task.State != StatePending || !bytes.Equal(task.Envelope, envelope) {
-		t.Fatalf("the task must stay pending with its envelope, got %q/%d", task.State, len(task.Envelope))
+	if task.State != StatePending || !task.Envelope.Equal(envelope) {
+		t.Fatalf("the task must stay pending with its envelope, got %q/%d", task.State, len(task.Envelope.Ciphertext))
 	}
 }
 
@@ -426,7 +425,7 @@ func TestRecoverCountsAFailedPublishStartAsFailed(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	mustEnqueue(t, box, key, []byte("ciphertext-1"), 1000)
+	mustEnqueue(t, box, key, testEnvelopeFor(key, "ciphertext-1"), 1000)
 
 	report, err := driver.Recover(context.Background(), 1000, 10)
 	if err != nil {
@@ -484,7 +483,7 @@ func TestRecoverCountsADuplicatedDelivery(t *testing.T) {
 	publisher := &recordingPublisher{}
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
-	mustEnqueue(t, box, key, []byte("ciphertext-1"), 1000)
+	mustEnqueue(t, box, key, testEnvelopeFor(key, "ciphertext-1"), 1000)
 
 	report, err := driver.Recover(context.Background(), 1000, 10)
 	if err != nil {
@@ -515,14 +514,14 @@ func TestRecoverReportSatisfiesTheInvariant(t *testing.T) {
 	refused := testKey("refused")
 	if _, err := ledger.Accept(context.Background(), acceptance.AcceptRequest{
 		Key:            refused,
-		EnvelopeDigest: digestOf([]byte("ciphertext-other")),
+		EnvelopeDigest: digestOf(testEnvelopeFor(refused, "ciphertext-other")),
 		NowMs:          500,
 	}); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
-	mustEnqueue(t, box, refused, []byte("ciphertext-refused"), 1000)
-	mustEnqueue(t, box, testKey("published-a"), []byte("ciphertext-a"), 1000)
-	mustEnqueue(t, box, testKey("published-b"), []byte("ciphertext-b"), 1000)
+	mustEnqueue(t, box, refused, testEnvelopeFor(refused, "ciphertext-refused"), 1000)
+	mustEnqueue(t, box, testKey("published-a"), testEnvelopeFor(testKey("published-a"), "ciphertext-a"), 1000)
+	mustEnqueue(t, box, testKey("published-b"), testEnvelopeFor(testKey("published-b"), "ciphertext-b"), 1000)
 
 	report, err := driver.Recover(context.Background(), 1000, 10)
 	if err != nil {

@@ -20,7 +20,6 @@ package outbox
 // task may still be answered with.
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -81,8 +80,8 @@ func TestSubmitWithADifferentEnvelopeForAPendingTaskIsRefused(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	first := []byte("ciphertext-1")
-	second := []byte("ciphertext-2")
+	first := testEnvelopeFor(key, "ciphertext-1")
+	second := testEnvelopeFor(key, "ciphertext-2")
 	mustEnqueue(t, box, key, first, 1000)
 
 	res, err := driver.Submit(context.Background(), SubmitRequest{Key: key, Envelope: second, NowMs: 2000})
@@ -96,8 +95,8 @@ func TestSubmitWithADifferentEnvelopeForAPendingTaskIsRefused(t *testing.T) {
 		t.Fatalf("a conflicting submission must publish nothing, got %d", publisher.count())
 	}
 	task := mustGet(t, box, key)
-	if task.State != StatePending || !bytes.Equal(task.Envelope, first) {
-		t.Fatalf("the stored task must be left untouched, got %q/%q", task.State, task.Envelope)
+	if task.State != StatePending || !task.Envelope.Equal(first) {
+		t.Fatalf("the stored task must be left untouched, got %q/%q", task.State, task.Envelope.Ciphertext)
 	}
 	if _, err := ledger.Get(context.Background(), key); !errors.Is(err, acceptance.ErrNotFound) {
 		t.Fatalf("a refused submission must not accept anything, got %v", err)
@@ -113,12 +112,12 @@ func TestSubmitWithADifferentEnvelopeForAPublishedTaskIsRefused(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	first := []byte("ciphertext-1")
+	first := testEnvelopeFor(key, "ciphertext-1")
 	if _, err := driver.Submit(context.Background(), SubmitRequest{Key: key, Envelope: first, NowMs: 1000}); err != nil {
 		t.Fatalf("submit: %v", err)
 	}
 
-	res, err := driver.Submit(context.Background(), SubmitRequest{Key: key, Envelope: []byte("ciphertext-2"), NowMs: 2000})
+	res, err := driver.Submit(context.Background(), SubmitRequest{Key: key, Envelope: testEnvelopeFor(key, "ciphertext-2"), NowMs: 2000})
 	if !errors.Is(err, ErrConflict) {
 		t.Fatalf("a different envelope for a published task must be refused with ErrConflict, got %v", err)
 	}
@@ -141,7 +140,7 @@ func TestCancelRefusesWhileAnotherAttemptHoldsTheLease(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 
 	done := make(chan struct{})
 	var submitErr error
@@ -156,8 +155,8 @@ func TestCancelRefusesWhileAnotherAttemptHoldsTheLease(t *testing.T) {
 		t.Fatalf("a cancellation must be refused with ErrLeaseHeld while another attempt holds the lease, got outcome %d (%v)", cancelOutcome, cancelErr)
 	}
 	task := mustGet(t, box, key)
-	if task.State != StatePending || !bytes.Equal(task.Envelope, envelope) {
-		t.Fatalf("a refused cancellation must leave the task and its ciphertext alone, got %q/%d", task.State, len(task.Envelope))
+	if task.State != StatePending || !task.Envelope.Equal(envelope) {
+		t.Fatalf("a refused cancellation must leave the task and its ciphertext alone, got %q/%d", task.State, len(task.Envelope.Ciphertext))
 	}
 
 	publisher.unblock()
@@ -182,15 +181,15 @@ func TestCancelTakesTheLeaseOfATaskNobodyDelivers(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 	mustEnqueue(t, box, key, envelope, 1000)
 
 	if outcome, err := driver.Cancel(context.Background(), key, 1500, "deleted"); err != nil || outcome != CancelOutcomeCancelled {
 		t.Fatalf("cancel: outcome %d (%v)", outcome, err)
 	}
 	task := mustGet(t, box, key)
-	if task.State != StateCancelled || len(task.Envelope) != 0 {
-		t.Fatalf("the cancelled task must keep no ciphertext, got %q/%d", task.State, len(task.Envelope))
+	if task.State != StateCancelled || !task.Envelope.IsZero() {
+		t.Fatalf("the cancelled task must keep no ciphertext, got %q/%d", task.State, len(task.Envelope.Ciphertext))
 	}
 	if publisher.count() != 0 {
 		t.Fatalf("a cancelled task must never be delivered, got %d", publisher.count())
@@ -207,7 +206,7 @@ func TestATasklessCompactedRecordIsRefused(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 	if _, err := ledger.Accept(context.Background(), acceptance.AcceptRequest{Key: key, EnvelopeDigest: digestOf(envelope), NowMs: 1000}); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
@@ -243,7 +242,7 @@ func TestATasklessTerminalRecordIsNotDelivered(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 	if _, err := ledger.Accept(context.Background(), acceptance.AcceptRequest{Key: key, EnvelopeDigest: digestOf(envelope), NowMs: 1000}); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
@@ -276,11 +275,11 @@ func TestATasklessAcceptanceWithADifferentEnvelopeIsRefused(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	if _, err := ledger.Accept(context.Background(), acceptance.AcceptRequest{Key: key, EnvelopeDigest: digestOf([]byte("ciphertext-1")), NowMs: 1000}); err != nil {
+	if _, err := ledger.Accept(context.Background(), acceptance.AcceptRequest{Key: key, EnvelopeDigest: digestOf(testEnvelopeFor(key, "ciphertext-1")), NowMs: 1000}); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
 
-	res, err := driver.Submit(context.Background(), SubmitRequest{Key: key, Envelope: []byte("ciphertext-2"), NowMs: 2000})
+	res, err := driver.Submit(context.Background(), SubmitRequest{Key: key, Envelope: testEnvelopeFor(key, "ciphertext-2"), NowMs: 2000})
 	if !errors.Is(err, ErrConflict) {
 		t.Fatalf("a different envelope for an accepted key must be refused with ErrConflict, got %v", err)
 	}
@@ -306,7 +305,7 @@ func TestSubmitOfPublishedTaskWithCompactedRecordIsRefused(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 	if _, err := ledger.Accept(context.Background(), acceptance.AcceptRequest{Key: key, EnvelopeDigest: digestOf(envelope), NowMs: 1000}); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
@@ -346,8 +345,8 @@ func TestSubmitOfPublishedTaskWithADifferentAcceptedEnvelopeIsRefused(t *testing
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	first := []byte("ciphertext-1")
-	second := []byte("ciphertext-2")
+	first := testEnvelopeFor(key, "ciphertext-1")
+	second := testEnvelopeFor(key, "ciphertext-2")
 	if _, err := ledger.Accept(context.Background(), acceptance.AcceptRequest{Key: key, EnvelopeDigest: digestOf(second), NowMs: 1000}); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
@@ -378,7 +377,7 @@ func TestSubmitOfPublishedTaskWithATerminalRecordIsRefused(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 	if _, err := ledger.Accept(context.Background(), acceptance.AcceptRequest{Key: key, EnvelopeDigest: digestOf(envelope), NowMs: 1000}); err != nil {
 		t.Fatalf("accept: %v", err)
 	}
@@ -434,7 +433,7 @@ func TestSubmissionResultCarriesTheReloadedTaskWhenTheLeaseIsHeldElsewhere(t *te
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 	mustEnqueue(t, box, key, envelope, 1000)
 
 	res, err := driver.Submit(context.Background(), SubmitRequest{Key: key, Envelope: envelope, NowMs: 1000})

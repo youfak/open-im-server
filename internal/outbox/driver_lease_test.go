@@ -21,7 +21,6 @@ package outbox
 // cancelled.
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -68,7 +67,7 @@ func TestASubmissionWhoseLeaseWasTakenOverCannotMarkPublished(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 
 	type outcome struct {
 		res *SubmitResult
@@ -106,8 +105,8 @@ func TestASubmissionWhoseLeaseWasTakenOverCannotMarkPublished(t *testing.T) {
 		t.Fatalf("the envelope was published once, got %d", publisher.count())
 	}
 	task := mustGet(t, box, key)
-	if task.State != StatePending || !bytes.Equal(task.Envelope, envelope) {
-		t.Fatalf("the task must stay pending with its envelope, got %q/%d", task.State, len(task.Envelope))
+	if task.State != StatePending || !task.Envelope.Equal(envelope) {
+		t.Fatalf("the task must stay pending with its envelope, got %q/%d", task.State, len(task.Envelope.Ciphertext))
 	}
 	if task.LeaseOwner != takeoverToken || task.LeaseUntil != 11000 {
 		t.Fatalf("the lease of the takeover must be untouched, got %q/%d", task.LeaseOwner, task.LeaseUntil)
@@ -124,12 +123,12 @@ func TestARecoveryRunWhoseLeaseWasTakenOverCannotCancel(t *testing.T) {
 	box := newTestOutbox(t)
 	inner := newTestLedger(t, newMutableRing(1))
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 	// Accepting the task of this key is refused by the ledger: the key is
 	// already accepted with another envelope.
 	if _, err := inner.Accept(context.Background(), acceptance.AcceptRequest{
 		Key:            key,
-		EnvelopeDigest: digestOf([]byte("ciphertext-other")),
+		EnvelopeDigest: digestOf(testEnvelopeFor(key, "ciphertext-other")),
 		NowMs:          500,
 	}); err != nil {
 		t.Fatalf("accept: %v", err)
@@ -168,8 +167,8 @@ func TestARecoveryRunWhoseLeaseWasTakenOverCannotCancel(t *testing.T) {
 		t.Fatalf("a task whose lease was taken over must be skipped, not cancelled, got %+v", got.report)
 	}
 	task := mustGet(t, box, key)
-	if task.State != StatePending || !bytes.Equal(task.Envelope, envelope) {
-		t.Fatalf("the task must stay pending with its envelope, got %q/%d", task.State, len(task.Envelope))
+	if task.State != StatePending || !task.Envelope.Equal(envelope) {
+		t.Fatalf("the task must stay pending with its envelope, got %q/%d", task.State, len(task.Envelope.Ciphertext))
 	}
 	if task.LeaseOwner != takeoverToken || task.LeaseUntil != 11000 {
 		t.Fatalf("the lease of the takeover must be untouched, got %q/%d", task.LeaseOwner, task.LeaseUntil)
@@ -191,7 +190,7 @@ func TestARecoveryRunWhoseLeaseWasTakenOverCannotMarkPublished(t *testing.T) {
 	publisher := newBlockingPublisher()
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 	mustEnqueue(t, box, key, envelope, 1000)
 
 	type outcome struct {
@@ -226,8 +225,8 @@ func TestARecoveryRunWhoseLeaseWasTakenOverCannotMarkPublished(t *testing.T) {
 		t.Fatalf("the envelope was published once, got %d", publisher.count())
 	}
 	task := mustGet(t, box, key)
-	if task.State != StatePending || !bytes.Equal(task.Envelope, envelope) {
-		t.Fatalf("the task must stay pending with its envelope, got %q/%d", task.State, len(task.Envelope))
+	if task.State != StatePending || !task.Envelope.Equal(envelope) {
+		t.Fatalf("the task must stay pending with its envelope, got %q/%d", task.State, len(task.Envelope.Ciphertext))
 	}
 	if task.LeaseOwner != takeoverToken || task.LeaseUntil != 11000 {
 		t.Fatalf("the lease of the takeover must be untouched, got %q/%d", task.LeaseOwner, task.LeaseUntil)
@@ -276,7 +275,7 @@ func TestARecoveryRunWhoseLeaseWasTakenOverCannotReschedule(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 	mustEnqueue(t, box, key, envelope, 1000)
 
 	type outcome struct {
@@ -309,8 +308,8 @@ func TestARecoveryRunWhoseLeaseWasTakenOverCannotReschedule(t *testing.T) {
 		t.Fatalf("a fenced out reschedule must be skipped, not retried, got %+v", got.report)
 	}
 	task := mustGet(t, box, key)
-	if task.State != StatePending || !bytes.Equal(task.Envelope, envelope) {
-		t.Fatalf("the task must stay pending with its envelope, got %q/%d", task.State, len(task.Envelope))
+	if task.State != StatePending || !task.Envelope.Equal(envelope) {
+		t.Fatalf("the task must stay pending with its envelope, got %q/%d", task.State, len(task.Envelope.Ciphertext))
 	}
 	if task.Attempts != 0 || task.NextAttemptAt != 1000 || task.LastError != "" {
 		t.Fatalf("a fenced out reschedule must change nothing, got %d/%d/%q", task.Attempts, task.NextAttemptAt, task.LastError)
@@ -330,7 +329,7 @@ func TestARecoveryRunDoesNotCountARetryAfterATakeoverPublished(t *testing.T) {
 	driver := newTestDriver(t, box, ledger, publisher, testConfig())
 
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 	mustEnqueue(t, box, key, envelope, 1000)
 
 	type outcome struct {
@@ -378,10 +377,10 @@ func TestARecoveryRunDoesNotCountACancelAfterATakeoverCancelled(t *testing.T) {
 	box := newTestOutbox(t)
 	inner := newTestLedger(t, newMutableRing(1))
 	key := testKey("m1")
-	envelope := []byte("ciphertext-1")
+	envelope := testEnvelopeFor(key, "ciphertext-1")
 	if _, err := inner.Accept(context.Background(), acceptance.AcceptRequest{
 		Key:            key,
-		EnvelopeDigest: digestOf([]byte("ciphertext-other")),
+		EnvelopeDigest: digestOf(testEnvelopeFor(key, "ciphertext-other")),
 		NowMs:          500,
 	}); err != nil {
 		t.Fatalf("accept: %v", err)

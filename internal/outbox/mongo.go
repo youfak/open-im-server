@@ -28,10 +28,29 @@ import (
 )
 
 // taskCollectionName is the collection the delivery tasks live in. It holds
-// the ciphertext envelope of a pending delivery and the metadata of the task,
-// and nothing else: no plaintext, no key material, no acceptance time and no
-// server message ID (ADR 0032 section 10.1).
+// the versioned, whitelist-only envelope of a pending delivery and the
+// metadata of the task, and nothing else: no plaintext, no key material, no
+// acceptance time and no server message ID (ADR 0032 section 10.1, DEC-39).
 const taskCollectionName = "e2ee_delivery_outbox"
+
+// envelopeDoc is the stored form of the whitelist-only Envelope. Its fields
+// are the complete whitelist: there is no field for a plaintext body, ex,
+// attachedInfo, offline push text, atUserIDList, an attachment key, a session
+// key, a private key, acceptedTime, serverMsgID or seq, so none of them can
+// reach the collection. The whitelist shape is enforced by a storage test on
+// the raw documents.
+type envelopeDoc struct {
+	Version     uint32          `bson:"version"`
+	SendID      string          `bson:"send_id"`
+	ClientMsgID string          `bson:"client_msg_id"`
+	RecvID      string          `bson:"recv_id,omitempty"`
+	GroupID     string          `bson:"group_id,omitempty"`
+	SessionType int32           `bson:"session_type"`
+	ContentType int32           `bson:"content_type"`
+	Options     map[string]bool `bson:"options,omitempty"`
+	SendTime    int64           `bson:"send_time"`
+	Ciphertext  []byte          `bson:"ciphertext"`
+}
 
 // taskDoc is the stored form of a task.
 //
@@ -43,7 +62,7 @@ type taskDoc struct {
 	SendID           string             `bson:"send_id"`
 	ConversationID   string             `bson:"conversation_id"`
 	ClientMsgID      string             `bson:"client_msg_id"`
-	Envelope         []byte             `bson:"envelope,omitempty"`
+	Envelope         *envelopeDoc       `bson:"envelope,omitempty"`
 	EnvelopeDigest   string             `bson:"envelope_digest"`
 	State            string             `bson:"state"`
 	Attempts         int                `bson:"attempts"`
@@ -125,7 +144,7 @@ func (m *Mongo) Enqueue(ctx context.Context, req EnqueueRequest) (*EnqueueResult
 		SendID:         req.Key.SendID,
 		ConversationID: req.Key.ConversationID,
 		ClientMsgID:    req.Key.ClientMsgID,
-		Envelope:       append([]byte(nil), req.Envelope...),
+		Envelope:       envelopeToDoc(req.Envelope),
 		EnvelopeDigest: digest,
 		State:          string(StatePending),
 		NextAttemptAt:  req.NowMs,
@@ -504,7 +523,7 @@ func docToTask(doc *taskDoc) *Task {
 			ConversationID: doc.ConversationID,
 			ClientMsgID:    doc.ClientMsgID,
 		},
-		Envelope:         append([]byte(nil), doc.Envelope...),
+		Envelope:         envelopeFromDoc(doc.Envelope),
 		EnvelopeDigest:   doc.EnvelopeDigest,
 		State:            State(doc.State),
 		Attempts:         doc.Attempts,
@@ -519,6 +538,45 @@ func docToTask(doc *taskDoc) *Task {
 		PublishedAt:      doc.PublishedAt,
 		CancelledAt:      doc.CancelledAt,
 	}
+}
+
+func envelopeToDoc(envelope Envelope) *envelopeDoc {
+	return &envelopeDoc{
+		Version:     envelope.Version,
+		SendID:      envelope.SendID,
+		ClientMsgID: envelope.ClientMsgID,
+		RecvID:      envelope.RecvID,
+		GroupID:     envelope.GroupID,
+		SessionType: envelope.SessionType,
+		ContentType: envelope.ContentType,
+		Options:     envelope.Clone().Options,
+		SendTime:    envelope.SendTime,
+		Ciphertext:  append([]byte(nil), envelope.Ciphertext...),
+	}
+}
+
+func envelopeFromDoc(doc *envelopeDoc) Envelope {
+	if doc == nil {
+		return Envelope{}
+	}
+	envelope := Envelope{
+		Version:     doc.Version,
+		SendID:      doc.SendID,
+		ClientMsgID: doc.ClientMsgID,
+		RecvID:      doc.RecvID,
+		GroupID:     doc.GroupID,
+		SessionType: doc.SessionType,
+		ContentType: doc.ContentType,
+		SendTime:    doc.SendTime,
+		Ciphertext:  append([]byte(nil), doc.Ciphertext...),
+	}
+	if len(doc.Options) > 0 {
+		envelope.Options = make(map[string]bool, len(doc.Options))
+		for name, enabled := range doc.Options {
+			envelope.Options[name] = enabled
+		}
+	}
+	return envelope
 }
 
 func isDuplicateKeyError(err error) bool {

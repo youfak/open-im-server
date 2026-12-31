@@ -44,7 +44,10 @@ func validateOwner(owner string) error {
 }
 
 // normalizeEnqueue validates an enqueue attempt and returns the digest of the
-// envelope. It writes nothing.
+// canonical encoding of its envelope. It writes nothing. The envelope is
+// checked against the whitelist rules and against the business key fail
+// closed: an unknown version, a forbidden field or option, a missing field, a
+// mismatched identity or an oversized envelope is refused.
 func normalizeEnqueue(req EnqueueRequest) (string, error) {
 	if err := validateKey(req.Key); err != nil {
 		return "", err
@@ -52,17 +55,19 @@ func normalizeEnqueue(req EnqueueRequest) (string, error) {
 	if err := validateNow(req.NowMs); err != nil {
 		return "", err
 	}
-	if len(req.Envelope) == 0 || len(req.Envelope) > MaxEnvelopeBytes {
-		return "", ErrInvalidRequest
+	if err := validateEnvelopeForKey(req.Key, req.Envelope); err != nil {
+		return "", err
 	}
-	return envelopeDigest(req.Envelope), nil
+	return envelopeDigest(req.Envelope.Encode()), nil
 }
 
-// envelopeDigest is the lower case hex SHA-256 digest of a ciphertext
+// envelopeDigest is the lower case hex SHA-256 digest of an encoded
 // envelope. It is computed here, never supplied by a caller, so the digest a
-// task carries always describes the envelope the task stores.
-func envelopeDigest(envelope []byte) string {
-	sum := sha256.Sum256(envelope)
+// task carries always describes the envelope the task stores. Because
+// Envelope.Encode is deterministic, the same Envelope always yields the same
+// digest.
+func envelopeDigest(encoded []byte) string {
+	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:])
 }
 
@@ -86,8 +91,6 @@ func cloneTask(task *Task) *Task {
 		return nil
 	}
 	cloned := *task
-	if task.Envelope != nil {
-		cloned.Envelope = append([]byte(nil), task.Envelope...)
-	}
+	cloned.Envelope = task.Envelope.Clone()
 	return &cloned
 }

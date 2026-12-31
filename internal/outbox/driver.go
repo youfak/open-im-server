@@ -87,9 +87,14 @@ const (
 // acceptance time and the server message ID, so a publisher never has to
 // invent either, and a consumer can deduplicate on them.
 type Delivery struct {
-	Key      Key
-	Envelope []byte
-	Record   *acceptance.Record
+	Key Key
+	// Envelope is the validated, whitelist-only delivery payload. It is a copy
+	// the publisher may keep; it carries no plaintext and no key material.
+	Envelope Envelope
+	// Record is the authoritative acceptance from the ledger. The acceptance
+	// time and the server message ID are read from here, never from the
+	// envelope (DEC-35).
+	Record *acceptance.Record
 }
 
 // Publisher hands an envelope to the message queue.
@@ -117,8 +122,11 @@ type Config struct {
 
 // SubmitRequest is one attempt to accept and deliver a message.
 type SubmitRequest struct {
-	Key      Key
-	Envelope []byte
+	Key Key
+	// Envelope is the whitelist-only delivery payload. It is validated fail
+	// closed before anything is written; its SendID and ClientMsgID must equal
+	// Key.
+	Envelope Envelope
 	NowMs    int64
 }
 
@@ -157,7 +165,8 @@ type RecoverReport struct {
 	// absorbed by the idempotency of the consumer side.
 	Duplicated int
 	// Failed counts the tasks whose decision this run could not record because
-	// of a storage error. The task is still pending.
+	// of a storage error, and tasks whose stored envelope failed the whitelist
+	// validation and was therefore never published. The task is still pending.
 	Failed int
 }
 
@@ -206,7 +215,7 @@ func (d *Driver) Submit(ctx context.Context, req SubmitRequest) (*SubmitResult, 
 		return nil, err
 	}
 
-	digest := envelopeDigest(req.Envelope)
+	digest := envelopeDigest(req.Envelope.Encode())
 
 	task, err := d.box.Get(ctx, req.Key)
 	switch {
@@ -318,6 +327,13 @@ func (d *Driver) deliver(ctx context.Context, task *Task, record *acceptance.Rec
 		return &SubmitResult{Record: record, Task: d.reload(ctx, task.Key)}, nil
 	}
 
+	// The stored envelope is re-validated against the whitelist and its digest
+	// right before it would be handed to the publisher. A task whose envelope
+	// fails the check must never be published: the failure is returned and
+	// nothing is rescheduled, so the caller cannot report a delivery.
+	if err := validateTaskEnvelope(task); err != nil {
+		return &SubmitResult{Record: record, Task: d.reload(ctx, task.Key)}, err
+	}
 	// The publish start is recorded under the lease before the envelope is
 	// handed to the publisher: a cancellation reads it to tell a task that can
 	// no longer be delivered from one whose delivery may already have
@@ -328,7 +344,7 @@ func (d *Driver) deliver(ctx context.Context, task *Task, record *acceptance.Rec
 		// token holds the lease now is the only one that may publish the task.
 		return &SubmitResult{Record: record, Task: d.reload(ctx, task.Key)}, err
 	}
-	if err := d.publisher.Publish(ctx, Delivery{Key: task.Key, Envelope: task.Envelope, Record: record}); err != nil {
+	if err := d.publisher.Publish(ctx, Delivery{Key: task.Key, Envelope: task.Envelope.Clone(), Record: record}); err != nil {
 		// A reschedule that is fenced out leaves the task to the attempt that
 		// holds the lease now; the failed publish is still what this call
 		// reports, and nothing is reported as published.
@@ -389,6 +405,14 @@ func (d *Driver) Recover(ctx context.Context, nowMs int64, limit int) (RecoverRe
 			countCancelOutcome(&report, applied, cancelErr)
 			continue
 		}
+		// The stored envelope is re-validated against the whitelist and its
+		// digest right before it would be published. A task whose envelope
+		// fails the check is never published; this run records that it failed
+		// to decide and leaves the task pending.
+		if err := validateTaskEnvelope(task); err != nil {
+			report.Failed++
+			continue
+		}
 		// The publish start is recorded under the lease before the envelope is
 		// handed to the publisher. A fence refusal leaves the task to the
 		// attempt that holds the lease now; any other error leaves it pending
@@ -401,7 +425,7 @@ func (d *Driver) Recover(ctx context.Context, nowMs int64, limit int) (RecoverRe
 			}
 			continue
 		}
-		if err := d.publisher.Publish(ctx, Delivery{Key: task.Key, Envelope: task.Envelope, Record: record}); err != nil {
+		if err := d.publisher.Publish(ctx, Delivery{Key: task.Key, Envelope: task.Envelope.Clone(), Record: record}); err != nil {
 			countRetryOutcome(&report, d.retryTask(ctx, task, token, nowMs, err))
 			continue
 		}
@@ -656,8 +680,5 @@ func validateSubmit(req SubmitRequest) error {
 	if err := validateNow(req.NowMs); err != nil {
 		return err
 	}
-	if len(req.Envelope) == 0 || len(req.Envelope) > MaxEnvelopeBytes {
-		return ErrInvalidRequest
-	}
-	return nil
+	return validateEnvelopeForKey(req.Key, req.Envelope)
 }

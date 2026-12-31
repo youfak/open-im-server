@@ -71,7 +71,7 @@ func (m *Memory) Enqueue(ctx context.Context, req EnqueueRequest) (*EnqueueResul
 	}
 	task := &Task{
 		Key:            req.Key,
-		Envelope:       append([]byte(nil), req.Envelope...),
+		Envelope:       req.Envelope.Clone(),
 		EnvelopeDigest: digest,
 		State:          StatePending,
 		NextAttemptAt:  req.NowMs,
@@ -329,10 +329,10 @@ func leaseFree(task *Task, owner string, nowMs int64) bool {
 	return task.LeaseOwner == "" || task.LeaseOwner == owner || task.LeaseUntil <= nowMs
 }
 
-// finish removes what a finished task must not keep: the ciphertext and the
-// lease.
+// finish removes what a finished task must not keep: the ciphertext envelope
+// and the lease.
 func finish(task *Task) {
-	task.Envelope = nil
+	task.Envelope = Envelope{}
 	task.LeaseOwner = ""
 	task.LeaseUntil = 0
 }

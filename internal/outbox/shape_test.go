@@ -53,7 +53,7 @@ func TestTaskCarriesNoAcceptanceMetadata(t *testing.T) {
 func TestEnqueueRequestCarriesNoDigest(t *testing.T) {
 	typ := reflect.TypeOf(EnqueueRequest{})
 	want := []string{"Key", "Envelope", "NowMs"}
-	kinds := []reflect.Kind{reflect.Struct, reflect.Slice, reflect.Int64}
+	kinds := []reflect.Kind{reflect.Struct, reflect.Struct, reflect.Int64}
 	if typ.NumField() != len(want) {
 		t.Fatalf("an enqueue request must have exactly %d fields, got %d", len(want), typ.NumField())
 	}
@@ -72,7 +72,7 @@ func TestEnqueueRequestCarriesNoDigest(t *testing.T) {
 func TestSubmitRequestCarriesNoClientSuppliedAcceptanceTime(t *testing.T) {
 	typ := reflect.TypeOf(SubmitRequest{})
 	want := []string{"Key", "Envelope", "NowMs"}
-	kinds := []reflect.Kind{reflect.Struct, reflect.Slice, reflect.Int64}
+	kinds := []reflect.Kind{reflect.Struct, reflect.Struct, reflect.Int64}
 	if typ.NumField() != len(want) {
 		t.Fatalf("a submit request must have exactly %d fields, got %d", len(want), typ.NumField())
 	}

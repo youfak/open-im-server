@@ -22,7 +22,6 @@ package outbox
 // interface does not require.
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -119,12 +118,45 @@ func testKey(clientMsgID string) Key {
 	return Key{SendID: "u1", ConversationID: "c1", ClientMsgID: clientMsgID}
 }
 
-func digestOf(envelope []byte) string {
-	sum := sha256.Sum256(envelope)
+// testEnvelopeFor builds a valid whitelist envelope whose stable identity
+// matches key, so every rule exercises an envelope the outbox accepts.
+func testEnvelopeFor(key Key, ciphertext string) Envelope {
+	return Envelope{
+		Version:     EnvelopeVersion1,
+		SendID:      key.SendID,
+		ClientMsgID: key.ClientMsgID,
+		RecvID:      "recv-1",
+		SessionType: envelopeSessionSingle,
+		ContentType: 101,
+		SendTime:    1000,
+		Ciphertext:  []byte(ciphertext),
+	}
+}
+
+// envelopeOfEncodedSize builds a valid envelope whose canonical encoding is
+// exactly size bytes.
+func envelopeOfEncodedSize(t *testing.T, key Key, size int) Envelope {
+	t.Helper()
+	envelope := testEnvelopeFor(key, "x")
+	overhead := len(envelope.Encode()) - len(envelope.Ciphertext)
+	if size <= overhead {
+		t.Fatalf("an encoded envelope of %d bytes is too small: the metadata alone is %d bytes", size, overhead)
+	}
+	envelope.Ciphertext = make([]byte, size-overhead)
+	return envelope
+}
+
+func digestOf(envelope Envelope) string {
+	sum := sha256.Sum256(envelope.Encode())
 	return hex.EncodeToString(sum[:])
 }
 
-func mustEnqueue(t *testing.T, box Outbox, key Key, envelope []byte, nowMs int64) *EnqueueResult {
+func digestOfBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func mustEnqueue(t *testing.T, box Outbox, key Key, envelope Envelope, nowMs int64) *EnqueueResult {
 	t.Helper()
 	res, err := box.Enqueue(context.Background(), EnqueueRequest{Key: key, Envelope: envelope, NowMs: nowMs})
 	if err != nil {
@@ -165,7 +197,7 @@ var rules = []struct {
 		name: "a first enqueue stores a pending task with its envelope",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			envelope := []byte("ciphertext-1")
+			envelope := testEnvelopeFor(key, "ciphertext-1")
 			res := mustEnqueue(t, box, key, envelope, 1000)
 			if !res.Created {
 				t.Fatalf("the first enqueue must create the task")
@@ -174,8 +206,8 @@ var rules = []struct {
 			if task.State != StatePending {
 				t.Fatalf("a new task must be pending, got %q", task.State)
 			}
-			if !bytes.Equal(task.Envelope, envelope) {
-				t.Fatalf("the pending task must carry the envelope, got %q", task.Envelope)
+			if !task.Envelope.Equal(envelope) {
+				t.Fatalf("the pending task must carry the envelope, got %q", task.Envelope.Ciphertext)
 			}
 			if task.EnvelopeDigest != digestOf(envelope) {
 				t.Fatalf("the digest must be the SHA-256 of the envelope, got %q", task.EnvelopeDigest)
@@ -190,7 +222,7 @@ var rules = []struct {
 				t.Fatalf("a new task must carry no lease, got %q/%d", task.LeaseOwner, task.LeaseUntil)
 			}
 			stored := mustGet(t, box, key)
-			if stored.State != StatePending || !bytes.Equal(stored.Envelope, envelope) {
+			if stored.State != StatePending || !stored.Envelope.Equal(envelope) {
 				t.Fatalf("the stored task must be the pending task with its envelope")
 			}
 		},
@@ -199,13 +231,13 @@ var rules = []struct {
 		name: "the same key and the same envelope is idempotent",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			envelope := []byte("ciphertext-1")
+			envelope := testEnvelopeFor(key, "ciphertext-1")
 			mustEnqueue(t, box, key, envelope, 1000)
 			res := mustEnqueue(t, box, key, envelope, 2000)
 			if res.Created {
 				t.Fatalf("a retry must not create a second task")
 			}
-			if res.Task.State != StatePending || !bytes.Equal(res.Task.Envelope, envelope) {
+			if res.Task.State != StatePending || !res.Task.Envelope.Equal(envelope) {
 				t.Fatalf("a retry must return the stored pending task")
 			}
 			if res.Task.CreatedAt != 1000 || res.Task.UpdatedAt != 1000 || res.Task.NextAttemptAt != 1000 {
@@ -217,14 +249,14 @@ var rules = []struct {
 		name: "the same key with a different envelope is a conflict that never overwrites",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			first := []byte("ciphertext-1")
+			first := testEnvelopeFor(key, "ciphertext-1")
 			mustEnqueue(t, box, key, first, 1000)
-			_, err := box.Enqueue(context.Background(), EnqueueRequest{Key: key, Envelope: []byte("ciphertext-2"), NowMs: 2000})
+			_, err := box.Enqueue(context.Background(), EnqueueRequest{Key: key, Envelope: testEnvelopeFor(key, "ciphertext-2"), NowMs: 2000})
 			if !errors.Is(err, ErrConflict) {
 				t.Fatalf("a different envelope must be a conflict, got %v", err)
 			}
 			stored := mustGet(t, box, key)
-			if !bytes.Equal(stored.Envelope, first) || stored.EnvelopeDigest != digestOf(first) {
+			if !stored.Envelope.Equal(first) || stored.EnvelopeDigest != digestOf(first) {
 				t.Fatalf("the stored envelope must never be overwritten")
 			}
 			if stored.CreatedAt != 1000 {
@@ -240,13 +272,13 @@ var rules = []struct {
 				name string
 				req  EnqueueRequest
 			}{
-				{"empty send id", EnqueueRequest{Key: Key{ConversationID: "c1", ClientMsgID: "m1"}, Envelope: []byte("x"), NowMs: 1000}},
-				{"empty conversation id", EnqueueRequest{Key: Key{SendID: "u1", ClientMsgID: "m1"}, Envelope: []byte("x"), NowMs: 1000}},
-				{"empty client message id", EnqueueRequest{Key: Key{SendID: "u1", ConversationID: "c1"}, Envelope: []byte("x"), NowMs: 1000}},
-				{"empty envelope", EnqueueRequest{Key: valid, Envelope: nil, NowMs: 1000}},
-				{"zero time", EnqueueRequest{Key: valid, Envelope: []byte("x"), NowMs: 0}},
-				{"negative time", EnqueueRequest{Key: valid, Envelope: []byte("x"), NowMs: -1}},
-				{"oversized envelope", EnqueueRequest{Key: valid, Envelope: make([]byte, MaxEnvelopeBytes+1), NowMs: 1000}},
+				{"empty send id", EnqueueRequest{Key: Key{ConversationID: "c1", ClientMsgID: "m1"}, Envelope: testEnvelopeFor(valid, "x"), NowMs: 1000}},
+				{"empty conversation id", EnqueueRequest{Key: Key{SendID: "u1", ClientMsgID: "m1"}, Envelope: testEnvelopeFor(valid, "x"), NowMs: 1000}},
+				{"empty client message id", EnqueueRequest{Key: Key{SendID: "u1", ConversationID: "c1"}, Envelope: testEnvelopeFor(valid, "x"), NowMs: 1000}},
+				{"empty envelope", EnqueueRequest{Key: valid, Envelope: Envelope{}, NowMs: 1000}},
+				{"zero time", EnqueueRequest{Key: valid, Envelope: testEnvelopeFor(valid, "x"), NowMs: 0}},
+				{"negative time", EnqueueRequest{Key: valid, Envelope: testEnvelopeFor(valid, "x"), NowMs: -1}},
+				{"oversized envelope", EnqueueRequest{Key: valid, Envelope: envelopeOfEncodedSize(t, valid, MaxEnvelopeBytes+1), NowMs: 1000}},
 			}
 			for _, tc := range cases {
 				_, err := box.Enqueue(context.Background(), tc.req)
@@ -269,8 +301,9 @@ var rules = []struct {
 	{
 		name: "the digest is computed from the envelope",
 		run: func(t *testing.T, box Outbox) {
-			envelope := []byte("ciphertext-1")
-			res := mustEnqueue(t, box, testKey("m1"), envelope, 1000)
+			key := testKey("m1")
+			envelope := testEnvelopeFor(key, "ciphertext-1")
+			res := mustEnqueue(t, box, key, envelope, 1000)
 			digest := res.Task.EnvelopeDigest
 			if len(digest) != 64 || digest != strings.ToLower(digest) {
 				t.Fatalf("the digest must be 64 lower case hexadecimal characters, got %q", digest)
@@ -284,7 +317,7 @@ var rules = []struct {
 		name: "concurrent enqueues of one key create one task",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			envelope := []byte("ciphertext-1")
+			envelope := testEnvelopeFor(key, "ciphertext-1")
 			const workers = 16
 			var created int64
 			var wg sync.WaitGroup
@@ -320,9 +353,8 @@ var rules = []struct {
 		run: func(t *testing.T, box Outbox) {
 			published := testKey("published")
 			cancelled := testKey("cancelled")
-			envelope := []byte("ciphertext-1")
-			mustEnqueue(t, box, published, envelope, 1000)
-			mustEnqueue(t, box, cancelled, envelope, 1000)
+			mustEnqueue(t, box, published, testEnvelopeFor(published, "ciphertext-1"), 1000)
+			mustEnqueue(t, box, cancelled, testEnvelopeFor(cancelled, "ciphertext-1"), 1000)
 			mustAcquire(t, box, published, "w1", 1000, 5000)
 			mustAcquire(t, box, cancelled, "w1", 1000, 5000)
 			if applied, err := box.MarkPublished(context.Background(), published, "w1", 2000); err != nil || !applied {
@@ -335,14 +367,14 @@ var rules = []struct {
 				key  Key
 				want State
 			}{{published, StatePublished}, {cancelled, StateCancelled}} {
-				res := mustEnqueue(t, box, tc.key, envelope, 3000)
+				res := mustEnqueue(t, box, tc.key, testEnvelopeFor(tc.key, "ciphertext-1"), 3000)
 				if res.Created {
 					t.Fatalf("a finished task must never be created again")
 				}
 				if res.Task.State != tc.want {
 					t.Fatalf("the finished task must stay %q, got %q", tc.want, res.Task.State)
 				}
-				if len(res.Task.Envelope) != 0 {
+				if !res.Task.Envelope.IsZero() {
 					t.Fatalf("a finished task must not carry an envelope again")
 				}
 			}
@@ -363,14 +395,14 @@ var rules = []struct {
 		name: "publishing clears the envelope and is idempotent",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			mustEnqueue(t, box, key, []byte("ciphertext-1"), 1000)
+			mustEnqueue(t, box, key, testEnvelopeFor(key, "ciphertext-1"), 1000)
 			mustAcquire(t, box, key, "w1", 1000, 5000)
 			if applied, err := box.MarkPublished(context.Background(), key, "w1", 2000); err != nil || !applied {
 				t.Fatalf("mark published: %v (%v)", applied, err)
 			}
 			task := mustGet(t, box, key)
-			if task.State != StatePublished || len(task.Envelope) != 0 || task.PublishedAt != 2000 {
-				t.Fatalf("a published task must lose its envelope and fix its time, got %q/%d/%d", task.State, len(task.Envelope), task.PublishedAt)
+			if task.State != StatePublished || !task.Envelope.IsZero() || task.PublishedAt != 2000 {
+				t.Fatalf("a published task must lose its envelope and fix its time, got %q/%d/%d", task.State, len(task.Envelope.Ciphertext), task.PublishedAt)
 			}
 			if applied, err := box.MarkPublished(context.Background(), key, "w1", 3000); err != nil || applied {
 				t.Fatalf("a second mark published must be a no-op, got %v (%v)", applied, err)
@@ -391,7 +423,7 @@ var rules = []struct {
 		name: "a cancelled task can never be published",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			mustEnqueue(t, box, key, []byte("ciphertext-1"), 1000)
+			mustEnqueue(t, box, key, testEnvelopeFor(key, "ciphertext-1"), 1000)
 			mustAcquire(t, box, key, "w1", 1000, 5000)
 			if applied, err := box.MarkCancelled(context.Background(), key, "w1", 2000, "deleted"); err != nil || !applied {
 				t.Fatalf("mark cancelled: %v (%v)", applied, err)
@@ -408,14 +440,14 @@ var rules = []struct {
 		name: "cancelling clears the envelope and is idempotent",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			mustEnqueue(t, box, key, []byte("ciphertext-1"), 1000)
+			mustEnqueue(t, box, key, testEnvelopeFor(key, "ciphertext-1"), 1000)
 			mustAcquire(t, box, key, "w1", 1000, 5000)
 			if applied, err := box.MarkCancelled(context.Background(), key, "w1", 2000, "deleted"); err != nil || !applied {
 				t.Fatalf("mark cancelled: %v (%v)", applied, err)
 			}
 			task := mustGet(t, box, key)
-			if task.State != StateCancelled || len(task.Envelope) != 0 || task.CancelledAt != 2000 || task.CancelReason != "deleted" {
-				t.Fatalf("a cancelled task must lose its envelope and keep its reason, got %q/%d/%d/%q", task.State, len(task.Envelope), task.CancelledAt, task.CancelReason)
+			if task.State != StateCancelled || !task.Envelope.IsZero() || task.CancelledAt != 2000 || task.CancelReason != "deleted" {
+				t.Fatalf("a cancelled task must lose its envelope and keep its reason, got %q/%d/%d/%q", task.State, len(task.Envelope.Ciphertext), task.CancelledAt, task.CancelReason)
 			}
 			if applied, err := box.MarkCancelled(context.Background(), key, "w1", 3000, "other"); err != nil || applied {
 				t.Fatalf("a second cancel must be a no-op, got %v (%v)", applied, err)
@@ -436,7 +468,7 @@ var rules = []struct {
 		name: "a published task can never be cancelled",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			mustEnqueue(t, box, key, []byte("ciphertext-1"), 1000)
+			mustEnqueue(t, box, key, testEnvelopeFor(key, "ciphertext-1"), 1000)
 			mustAcquire(t, box, key, "w1", 1000, 5000)
 			if applied, err := box.MarkPublished(context.Background(), key, "w1", 2000); err != nil || !applied {
 				t.Fatalf("mark published: %v (%v)", applied, err)
@@ -453,7 +485,7 @@ var rules = []struct {
 		name: "retry later records the attempt and releases the lease",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			mustEnqueue(t, box, key, []byte("ciphertext-1"), 1000)
+			mustEnqueue(t, box, key, testEnvelopeFor(key, "ciphertext-1"), 1000)
 			if ok, err := box.Acquire(context.Background(), key, "w1", 1000, 5000); err != nil || !ok {
 				t.Fatalf("acquire: %v (%v)", ok, err)
 			}
@@ -467,7 +499,7 @@ var rules = []struct {
 			if task.LeaseOwner != "" || task.LeaseUntil != 0 {
 				t.Fatalf("a retry must release the lease, got %q/%d", task.LeaseOwner, task.LeaseUntil)
 			}
-			if task.State != StatePending || len(task.Envelope) == 0 {
+			if task.State != StatePending || task.Envelope.IsZero() {
 				t.Fatalf("a retry must keep the task pending with its envelope")
 			}
 			// The retry released the lease, so the next attempt takes it again
@@ -504,7 +536,7 @@ var rules = []struct {
 		name: "a due pending task is claimed and leased",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			envelope := []byte("ciphertext-1")
+			envelope := testEnvelopeFor(key, "ciphertext-1")
 			mustEnqueue(t, box, key, envelope, 1000)
 			tasks, err := box.ClaimDue(context.Background(), 1000, 5000, "w1", 10)
 			if err != nil {
@@ -513,7 +545,7 @@ var rules = []struct {
 			if len(tasks) != 1 {
 				t.Fatalf("the due task must be claimed, got %d", len(tasks))
 			}
-			if !bytes.Equal(tasks[0].Envelope, envelope) || tasks[0].State != StatePending {
+			if !tasks[0].Envelope.Equal(envelope) || tasks[0].State != StatePending {
 				t.Fatalf("a claimed task must carry its envelope and stay pending")
 			}
 			if tasks[0].LeaseOwner != "w1" || tasks[0].LeaseUntil != 6000 {
@@ -529,7 +561,7 @@ var rules = []struct {
 		name: "a task under an unexpired lease of another owner is not claimed",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			mustEnqueue(t, box, key, []byte("ciphertext-1"), 1000)
+			mustEnqueue(t, box, key, testEnvelopeFor(key, "ciphertext-1"), 1000)
 			if _, err := box.ClaimDue(context.Background(), 1000, 5000, "w1", 10); err != nil {
 				t.Fatalf("claim due: %v", err)
 			}
@@ -546,7 +578,7 @@ var rules = []struct {
 		name: "an expired lease can be taken over",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			mustEnqueue(t, box, key, []byte("ciphertext-1"), 1000)
+			mustEnqueue(t, box, key, testEnvelopeFor(key, "ciphertext-1"), 1000)
 			if _, err := box.ClaimDue(context.Background(), 1000, 5000, "w1", 10); err != nil {
 				t.Fatalf("claim due: %v", err)
 			}
@@ -563,7 +595,7 @@ var rules = []struct {
 		name: "claim due is ordered and limited",
 		run: func(t *testing.T, box Outbox) {
 			for i, id := range []string{"a", "b", "c"} {
-				mustEnqueue(t, box, testKey(id), []byte("ciphertext-"+id), int64(1000+i*1000))
+				mustEnqueue(t, box, testKey(id), testEnvelopeFor(testKey(id), "ciphertext-"+id), int64(1000+i*1000))
 			}
 			tasks, err := box.ClaimDue(context.Background(), 5000, 1000, "w1", 2)
 			if err != nil {
@@ -612,7 +644,7 @@ var rules = []struct {
 		name: "acquire reports whether the lease was taken",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			mustEnqueue(t, box, key, []byte("ciphertext-1"), 1000)
+			mustEnqueue(t, box, key, testEnvelopeFor(key, "ciphertext-1"), 1000)
 			if ok, err := box.Acquire(context.Background(), key, "w1", 1000, 5000); err != nil || !ok {
 				t.Fatalf("the first acquire must take the lease, got %v (%v)", ok, err)
 			}
@@ -646,14 +678,14 @@ var rules = []struct {
 		name: "claiming does not change the state or the attempts",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			envelope := []byte("ciphertext-1")
+			envelope := testEnvelopeFor(key, "ciphertext-1")
 			mustEnqueue(t, box, key, envelope, 1000)
 			if _, err := box.ClaimDue(context.Background(), 1000, 5000, "w1", 10); err != nil {
 				t.Fatalf("claim due: %v", err)
 			}
 			task := mustGet(t, box, key)
-			if task.State != StatePending || task.Attempts != 0 || !bytes.Equal(task.Envelope, envelope) {
-				t.Fatalf("claiming must only take a lease, got %q/%d/%d", task.State, task.Attempts, len(task.Envelope))
+			if task.State != StatePending || task.Attempts != 0 || !task.Envelope.Equal(envelope) {
+				t.Fatalf("claiming must only take a lease, got %q/%d/%d", task.State, task.Attempts, len(task.Envelope.Ciphertext))
 			}
 		},
 	},
@@ -661,7 +693,7 @@ var rules = []struct {
 		name: "count pending counts only pending tasks",
 		run: func(t *testing.T, box Outbox) {
 			for _, id := range []string{"a", "b", "c"} {
-				mustEnqueue(t, box, testKey(id), []byte("ciphertext-"+id), 1000)
+				mustEnqueue(t, box, testKey(id), testEnvelopeFor(testKey(id), "ciphertext-"+id), 1000)
 			}
 			mustAcquire(t, box, testKey("a"), "w1", 1000, 5000)
 			mustAcquire(t, box, testKey("b"), "w1", 1000, 5000)
@@ -683,10 +715,10 @@ var rules = []struct {
 	{
 		name: "an envelope at the size limit is accepted",
 		run: func(t *testing.T, box Outbox) {
-			envelope := make([]byte, MaxEnvelopeBytes)
+			envelope := envelopeOfEncodedSize(t, testKey("m1"), MaxEnvelopeBytes)
 			res := mustEnqueue(t, box, testKey("m1"), envelope, 1000)
-			if len(res.Task.Envelope) != MaxEnvelopeBytes {
-				t.Fatalf("an envelope at the limit must be stored whole, got %d bytes", len(res.Task.Envelope))
+			if len(res.Task.Envelope.Encode()) != MaxEnvelopeBytes {
+				t.Fatalf("an envelope at the limit must be stored whole, got %d bytes", len(res.Task.Envelope.Encode()))
 			}
 		},
 	},
@@ -694,7 +726,7 @@ var rules = []struct {
 		name: "a task scheduled in the future is not claimed",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			mustEnqueue(t, box, key, []byte("ciphertext-1"), 1000)
+			mustEnqueue(t, box, key, testEnvelopeFor(key, "ciphertext-1"), 1000)
 			mustAcquire(t, box, key, "w1", 1000, 5000)
 			if err := box.RetryLater(context.Background(), key, "w1", 1000, 9000, "boom"); err != nil {
 				t.Fatalf("retry later: %v", err)
@@ -718,14 +750,13 @@ var rules = []struct {
 	{
 		name: "a terminal write by a non-holder of the lease is refused",
 		run: func(t *testing.T, box Outbox) {
-			envelope := []byte("ciphertext-1")
 			// A task whose lease is held by another token.
 			held := testKey("held")
-			mustEnqueue(t, box, held, envelope, 1000)
+			mustEnqueue(t, box, held, testEnvelopeFor(held, "ciphertext-1"), 1000)
 			mustAcquire(t, box, held, "w1", 1000, 5000)
 			// A task that carries no lease at all.
 			unleased := testKey("unleased")
-			mustEnqueue(t, box, unleased, envelope, 1000)
+			mustEnqueue(t, box, unleased, testEnvelopeFor(unleased, "ciphertext-1"), 1000)
 			for _, tc := range []struct {
 				name  string
 				key   Key
@@ -742,8 +773,8 @@ var rules = []struct {
 					t.Fatalf("%s: retrying must be ErrLeaseLost, got %v", tc.name, err)
 				}
 				after := mustGet(t, box, tc.key)
-				if after.State != StatePending || !bytes.Equal(after.Envelope, envelope) {
-					t.Fatalf("%s: a refused write must leave the task pending with its envelope, got %q/%d", tc.name, after.State, len(after.Envelope))
+				if after.State != StatePending || !after.Envelope.Equal(testEnvelopeFor(tc.key, "ciphertext-1")) {
+					t.Fatalf("%s: a refused write must leave the task pending with its envelope, got %q/%d", tc.name, after.State, len(after.Envelope.Ciphertext))
 				}
 				if after.Attempts != before.Attempts || after.NextAttemptAt != before.NextAttemptAt || after.LastError != before.LastError {
 					t.Fatalf("%s: a refused write must not touch the attempts or the schedule", tc.name)
@@ -761,7 +792,7 @@ var rules = []struct {
 		name: "an expired lease taken over fences the previous holder out",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			envelope := []byte("ciphertext-1")
+			envelope := testEnvelopeFor(key, "ciphertext-1")
 			mustEnqueue(t, box, key, envelope, 1000)
 			mustAcquire(t, box, key, "w1", 1000, 5000)
 			// The lease of w1 expired at 6000 and w2 took it over.
@@ -776,8 +807,8 @@ var rules = []struct {
 				t.Fatalf("the previous holder must not schedule a retry, got %v", err)
 			}
 			task := mustGet(t, box, key)
-			if task.State != StatePending || !bytes.Equal(task.Envelope, envelope) {
-				t.Fatalf("the task must stay pending with its envelope, got %q/%d", task.State, len(task.Envelope))
+			if task.State != StatePending || !task.Envelope.Equal(envelope) {
+				t.Fatalf("the task must stay pending with its envelope, got %q/%d", task.State, len(task.Envelope.Ciphertext))
 			}
 			if task.LeaseOwner != "w2" || task.LeaseUntil != 11000 {
 				t.Fatalf("the lease of the takeover must be untouched, got %q/%d", task.LeaseOwner, task.LeaseUntil)
@@ -793,14 +824,14 @@ var rules = []struct {
 			// The same rule holds for a cancellation: the previous holder is
 			// refused, the new holder succeeds.
 			other := testKey("m2")
-			mustEnqueue(t, box, other, envelope, 1000)
+			mustEnqueue(t, box, other, testEnvelopeFor(other, "ciphertext-1"), 1000)
 			mustAcquire(t, box, other, "w1", 1000, 5000)
 			mustAcquire(t, box, other, "w2", 6000, 5000)
 			if _, err := box.MarkCancelled(context.Background(), other, "w1", 7000, "deleted"); !errors.Is(err, ErrLeaseLost) {
 				t.Fatalf("the previous holder must not cancel after a takeover, got %v", err)
 			}
-			if task := mustGet(t, box, other); task.State != StatePending || len(task.Envelope) == 0 {
-				t.Fatalf("the refused cancel of the previous holder must change nothing, got %q/%d", task.State, len(task.Envelope))
+			if task := mustGet(t, box, other); task.State != StatePending || task.Envelope.IsZero() {
+				t.Fatalf("the refused cancel of the previous holder must change nothing, got %q/%d", task.State, len(task.Envelope.Ciphertext))
 			}
 			if _, err := box.MarkCancelled(context.Background(), other, "w2", 7000, "deleted"); err != nil {
 				t.Fatalf("the new holder must be able to cancel: %v", err)
@@ -811,7 +842,7 @@ var rules = []struct {
 		name: "a terminal write requires a lease token",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			mustEnqueue(t, box, key, []byte("ciphertext-1"), 1000)
+			mustEnqueue(t, box, key, testEnvelopeFor(key, "ciphertext-1"), 1000)
 			mustAcquire(t, box, key, "w1", 1000, 5000)
 			if _, err := box.MarkPublished(context.Background(), key, "", 2000); !errors.Is(err, ErrInvalidRequest) {
 				t.Fatalf("publishing with an empty owner must be ErrInvalidRequest, got %v", err)
@@ -826,8 +857,8 @@ var rules = []struct {
 				t.Fatalf("an empty owner must be refused before the task is looked up, got %v", err)
 			}
 			task := mustGet(t, box, key)
-			if task.State != StatePending || len(task.Envelope) == 0 || task.LeaseOwner != "w1" || task.LeaseUntil != 6000 {
-				t.Fatalf("a write without a token must change nothing, got %q/%d/%q/%d", task.State, len(task.Envelope), task.LeaseOwner, task.LeaseUntil)
+			if task.State != StatePending || task.Envelope.IsZero() || task.LeaseOwner != "w1" || task.LeaseUntil != 6000 {
+				t.Fatalf("a write without a token must change nothing, got %q/%d/%q/%d", task.State, len(task.Envelope.Ciphertext), task.LeaseOwner, task.LeaseUntil)
 			}
 			if applied, err := box.MarkPublished(context.Background(), key, "w1", 2000); err != nil || !applied {
 				t.Fatalf("mark published: %v (%v)", applied, err)
@@ -844,9 +875,8 @@ var rules = []struct {
 		run: func(t *testing.T, box Outbox) {
 			published := testKey("published")
 			cancelled := testKey("cancelled")
-			envelope := []byte("ciphertext-1")
-			mustEnqueue(t, box, published, envelope, 1000)
-			mustEnqueue(t, box, cancelled, envelope, 1000)
+			mustEnqueue(t, box, published, testEnvelopeFor(published, "ciphertext-1"), 1000)
+			mustEnqueue(t, box, cancelled, testEnvelopeFor(cancelled, "ciphertext-1"), 1000)
 			mustAcquire(t, box, published, "w1", 1000, 5000)
 			mustAcquire(t, box, cancelled, "w1", 1000, 5000)
 			if applied, err := box.MarkPublished(context.Background(), published, "w1", 2000); err != nil || !applied {
@@ -861,15 +891,15 @@ var rules = []struct {
 				t.Fatalf("a repeated mark published must be a no-op, got %v (%v)", applied, err)
 			}
 			task := mustGet(t, box, published)
-			if task.PublishedAt != 2000 || task.UpdatedAt != 2000 || task.State != StatePublished || len(task.Envelope) != 0 {
-				t.Fatalf("a repeated publish must keep the first time, got %d/%d/%q/%d", task.PublishedAt, task.UpdatedAt, task.State, len(task.Envelope))
+			if task.PublishedAt != 2000 || task.UpdatedAt != 2000 || task.State != StatePublished || !task.Envelope.IsZero() {
+				t.Fatalf("a repeated publish must keep the first time, got %d/%d/%q/%d", task.PublishedAt, task.UpdatedAt, task.State, len(task.Envelope.Ciphertext))
 			}
 			if applied, err := box.MarkCancelled(context.Background(), cancelled, "w2", 3000, "second"); err != nil || applied {
 				t.Fatalf("a repeated mark cancelled must be a no-op, got %v (%v)", applied, err)
 			}
 			task = mustGet(t, box, cancelled)
-			if task.CancelledAt != 2000 || task.CancelReason != "first" || task.State != StateCancelled || len(task.Envelope) != 0 {
-				t.Fatalf("a repeated cancel must keep the first reason and time, got %d/%q/%q/%d", task.CancelledAt, task.CancelReason, task.State, len(task.Envelope))
+			if task.CancelledAt != 2000 || task.CancelReason != "first" || task.State != StateCancelled || !task.Envelope.IsZero() {
+				t.Fatalf("a repeated cancel must keep the first reason and time, got %d/%q/%q/%d", task.CancelledAt, task.CancelReason, task.State, len(task.Envelope.Ciphertext))
 			}
 		},
 	},
@@ -877,7 +907,7 @@ var rules = []struct {
 		name: "mark publish started records the first start and never overwrites",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			envelope := []byte("ciphertext-1")
+			envelope := testEnvelopeFor(key, "ciphertext-1")
 			mustEnqueue(t, box, key, envelope, 1000)
 			mustAcquire(t, box, key, "w1", 1000, 5000)
 			if err := box.MarkPublishStarted(context.Background(), key, "w1", 2000); err != nil {
@@ -887,8 +917,8 @@ var rules = []struct {
 			if task.PublishStartedAt != 2000 {
 				t.Fatalf("the first publish start must be recorded, got %d", task.PublishStartedAt)
 			}
-			if task.State != StatePending || task.Attempts != 0 || !bytes.Equal(task.Envelope, envelope) {
-				t.Fatalf("a publish start must not touch the state, the attempts or the envelope, got %q/%d/%d", task.State, task.Attempts, len(task.Envelope))
+			if task.State != StatePending || task.Attempts != 0 || !task.Envelope.Equal(envelope) {
+				t.Fatalf("a publish start must not touch the state, the attempts or the envelope, got %q/%d/%d", task.State, task.Attempts, len(task.Envelope.Ciphertext))
 			}
 			if task.LeaseOwner != "w1" || task.LeaseUntil != 6000 {
 				t.Fatalf("a publish start must not touch the lease, got %q/%d", task.LeaseOwner, task.LeaseUntil)
@@ -918,7 +948,7 @@ var rules = []struct {
 		name: "mark publish started requires a lease and a pending task",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			mustEnqueue(t, box, key, []byte("ciphertext-1"), 1000)
+			mustEnqueue(t, box, key, testEnvelopeFor(key, "ciphertext-1"), 1000)
 			// A pending task that carries no lease at all.
 			if err := box.MarkPublishStarted(context.Background(), key, "w1", 2000); !errors.Is(err, ErrLeaseLost) {
 				t.Fatalf("a publish start without a lease must be ErrLeaseLost, got %v", err)
@@ -953,7 +983,7 @@ var rules = []struct {
 		name: "an expired lease taken over fences the previous holder out of the publish start",
 		run: func(t *testing.T, box Outbox) {
 			key := testKey("m1")
-			mustEnqueue(t, box, key, []byte("ciphertext-1"), 1000)
+			mustEnqueue(t, box, key, testEnvelopeFor(key, "ciphertext-1"), 1000)
 			mustAcquire(t, box, key, "w1", 1000, 5000)
 			mustAcquire(t, box, key, "w2", 6000, 5000)
 			if err := box.MarkPublishStarted(context.Background(), key, "w1", 7000); !errors.Is(err, ErrLeaseLost) {
