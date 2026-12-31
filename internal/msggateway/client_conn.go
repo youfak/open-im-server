@@ -191,7 +191,9 @@ func (c *websocketClientConn) onReadTextMessage(buf []byte) error {
 		}
 		return c.writeMessage(websocket.TextMessage, msgData)
 	default:
-		return fmt.Errorf("not support text message type %s", msg.Type)
+		// msg.Type is fully controlled by the peer, so only its byte length is
+		// reported: the value itself never reaches the error or the log.
+		return fmt.Errorf("not support text message type, typeBytes %d", len(msg.Type))
 	}
 }
 
