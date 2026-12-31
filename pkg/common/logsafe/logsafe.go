@@ -263,17 +263,45 @@ func RedactedError(err error) error {
 	return redactedError{msg: RedactSecrets(err.Error())}
 }
 
-// RedactSecrets masks JWT-looking values and credential-shaped key/value
-// pairs in s.
+// RedactSecrets masks credential-shaped key/value pairs, JWT-looking values
+// and "Bearer <token>" credentials in s.
+//
+// Key/value pairs are matched before the JWT shapes so that the value under a
+// credential key is replaced as a whole: "token=<jwt>" becomes
+// "token=[REDACTED]" instead of leaving a stray bracket behind. Key names are
+// matched as whole identifiers built from a credential word with an optional
+// prefix (refreshToken, accessToken, sessionToken) or one of a small set of
+// suffixes (tokenMap), which keeps counters such as tokenMapCount untouched.
+// A bare opaque secret that carries neither a credential key nor a Bearer
+// scheme is not masked: there is no safe way to tell it apart from text.
 func RedactSecrets(s string) string {
+	s = kvSecretPattern.ReplaceAllString(s, "${1}${2}[REDACTED]")
 	s = jwtPattern.ReplaceAllString(s, "[REDACTED_JWT]")
-	return kvSecretPattern.ReplaceAllString(s, "${1}${2}[REDACTED]")
+	s = extendedJWTSecretPattern.ReplaceAllString(s, "[REDACTED_JWT]")
+	return bearerPattern.ReplaceAllString(s, "${1}${2}[REDACTED]")
 }
 
 var (
-	jwtPattern      = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*`)
+	// credentialKeyPattern matches a whole identifier that names a credential:
+	// an optional prefix, the credential word (optionally plural) and only an
+	// allowlisted suffix, so that "tokenMap" matches and a counter such as
+	// "tokenMapCount" does not.
+	credentialKeyPattern = `\b[A-Za-z0-9_-]*(?:token|secret|password|authorization|api[_-]?key|credential)(?:s)?(?:[_-]?(?:map|value|str|string|bytes|hash|json))?`
+	// bearerValuePattern matches the two-part "Bearer <token>" value of an
+	// authorization key, so the opaque token goes with the scheme word.
+	bearerValuePattern = `bearer\s+[A-Za-z0-9._~+/=-]+`
+
 	kvSecretPattern = regexp.MustCompile(
-		`(?i)\b(token|secret|password|authorization|api[_-]?key)\b("?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;)\]}]+)`)
+		`(?i)(` + credentialKeyPattern + `)\b("?\s*[=:]\s*)(` + bearerValuePattern + `|"[^"]*"|'[^']*'|[^\s,;)\]}]+)`)
+	// bearerPattern masks a "Bearer <token>" credential that has no key name in
+	// front of it.
+	bearerPattern = regexp.MustCompile(`(?i)\b(bearer)(\s+)([A-Za-z0-9._~+/=-]{4,})`)
+	jwtPattern    = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*`)
+	// extendedJWTSecretPattern matches a JWT whose header is not base64url of
+	// `{"` and therefore does not start with "eyJ". Requiring three long
+	// base64url segments keeps host names, version numbers and other dotted
+	// identifiers out of the mask.
+	extendedJWTSecretPattern = regexp.MustCompile(`\b[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
 )
 
 type redactedError struct{ msg string }
