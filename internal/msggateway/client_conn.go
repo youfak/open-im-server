@@ -165,7 +165,7 @@ func (c *websocketClientConn) readMessage() ([]byte, error) {
 			if len(buf) == 0 {
 				return nil, errors.New("websocket connection closed by peer")
 			}
-			return nil, fmt.Errorf("websocket connection closed by peer, data %s", string(buf))
+			return nil, fmt.Errorf("websocket connection closed by peer, dataBytes %d", len(buf))
 		default:
 			return nil, fmt.Errorf("unknown websocket message type %d", messageType)
 		}
@@ -196,20 +196,20 @@ func (c *websocketClientConn) onReadTextMessage(buf []byte) error {
 }
 
 func (c *websocketClientConn) pingHandler(appData string) error {
-	log.ZDebug(context.Background(), "ping handler recv ping", "remoteAddr", c.conn.RemoteAddr(), "appData", appData)
+	log.ZDebug(context.Background(), "ping handler recv ping", "remoteAddr", c.conn.RemoteAddr(), "appDataBytes", len(appData))
 	if err := c.setReadDeadline(); err != nil {
 		return err
 	}
 	err := c.conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(time.Second*1))
 	if err != nil {
-		log.ZWarn(context.Background(), "ping handler write pong error", err, "remoteAddr", c.conn.RemoteAddr(), "appData", appData)
+		log.ZWarn(context.Background(), "ping handler write pong error", err, "remoteAddr", c.conn.RemoteAddr(), "appDataBytes", len(appData))
 	}
-	log.ZDebug(context.Background(), "ping handler write pong success", "remoteAddr", c.conn.RemoteAddr(), "appData", appData)
+	log.ZDebug(context.Background(), "ping handler write pong success", "remoteAddr", c.conn.RemoteAddr(), "appDataBytes", len(appData))
 	return nil
 }
 
 func (c *websocketClientConn) pongHandler(appData string) error {
-	log.ZDebug(context.Background(), "pong handler recv pong", "remoteAddr", c.conn.RemoteAddr(), "appData", appData)
+	log.ZDebug(context.Background(), "pong handler recv pong", "remoteAddr", c.conn.RemoteAddr(), "appDataBytes", len(appData))
 	if err := c.setReadDeadline(); err != nil {
 		return err
 	}
