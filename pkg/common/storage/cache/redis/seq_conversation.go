@@ -432,10 +432,16 @@ func (s *seqConversationCacheRedis) GetMaxSeqWithTime(ctx context.Context, conve
 func (s *seqConversationCacheRedis) SetMinSeqs(ctx context.Context, seqs map[string]int64) error {
 	keys := make([]string, 0, len(seqs))
 	for conversationID, seq := range seqs {
-		keys = append(keys, s.getMinSeqKey(conversationID))
 		if err := s.mgo.SetMinSeq(ctx, conversationID, seq); err != nil {
+			// Invalidate the keys whose database write already succeeded so the
+			// cache cannot keep serving a stale lower watermark after a partial
+			// failure.
+			if len(keys) > 0 {
+				_ = DeleteCacheBySlot(ctx, s.rcClient, keys)
+			}
 			return err
 		}
+		keys = append(keys, s.getMinSeqKey(conversationID))
 	}
 	return DeleteCacheBySlot(ctx, s.rcClient, keys)
 }

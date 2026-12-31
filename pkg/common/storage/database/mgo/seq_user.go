@@ -22,11 +22,31 @@ func NewSeqUserMongo(db *mongo.Database) (database.SeqUser, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &seqUserMongo{coll: coll}, nil
+	return &seqUserMongo{
+		coll:                coll,
+		seqConversationColl: db.Collection(database.SeqConversationName),
+	}, nil
 }
 
 type seqUserMongo struct {
-	coll *mongo.Collection
+	coll                *mongo.Collection
+	seqConversationColl *mongo.Collection
+}
+
+// getAuthoritativeConversationMaxSeq reads the conversation high watermark
+// straight from MongoDB. The Redis cache (including its pre-allocated cursor)
+// must never decide the legal boundary of a per-user watermark.
+func (s *seqUserMongo) getAuthoritativeConversationMaxSeq(ctx context.Context, conversationID string) (int64, error) {
+	seq, err := mongoutil.FindOne[int64](ctx, s.seqConversationColl,
+		bson.M{"conversation_id": conversationID},
+		options.FindOne().SetProjection(bson.M{"_id": 0, "max_seq": 1}))
+	if err == nil {
+		return seq, nil
+	}
+	if IsNotFound(err) {
+		return 0, nil
+	}
+	return 0, err
 }
 
 func (s *seqUserMongo) setSeq(ctx context.Context, conversationID string, userID string, seq int64, field string) error {
@@ -73,6 +93,19 @@ func (s *seqUserMongo) GetUserMaxSeq(ctx context.Context, conversationID string,
 }
 
 func (s *seqUserMongo) SetUserMaxSeq(ctx context.Context, conversationID string, userID string, seq int64) error {
+	if err := validateWatermarkNonNegative(seq); err != nil {
+		return err
+	}
+	maxSeq, err := s.getAuthoritativeConversationMaxSeq(ctx, conversationID)
+	if err != nil {
+		return err
+	}
+	if err := validateUserMaxSeqBound(seq, maxSeq); err != nil {
+		return err
+	}
+	// Lowering and resetting to zero are legitimate for seq_user.max_seq (kick /
+	// leave / join), so there is no monotonic condition: the value is written by
+	// the same unconditional upsert the read path already used.
 	return s.setSeq(ctx, conversationID, userID, seq, "max_seq")
 }
 
@@ -81,7 +114,26 @@ func (s *seqUserMongo) GetUserMinSeq(ctx context.Context, conversationID string,
 }
 
 func (s *seqUserMongo) SetUserMinSeq(ctx context.Context, conversationID string, userID string, seq int64) error {
-	return s.setSeq(ctx, conversationID, userID, seq, "min_seq")
+	if err := validateWatermarkNonNegative(seq); err != nil {
+		return err
+	}
+	maxSeq, err := s.getAuthoritativeConversationMaxSeq(ctx, conversationID)
+	if err != nil {
+		return err
+	}
+	if err := validateMinSeqBound(seq, maxSeq); err != nil {
+		return err
+	}
+	// One atomic statement: $max raises the stored min_seq only and creates the
+	// document when it does not exist yet, so there is no read-then-write window
+	// in which a concurrent writer could move the watermark backwards.
+	update := monotonicMinSeqUpdate(seq, bson.M{
+		"user_id":         userID,
+		"conversation_id": conversationID,
+		"max_seq":         int64(0),
+		"read_seq":        int64(0),
+	})
+	return mongoutil.UpdateOne(ctx, s.coll, seqUserIdentityFilter(conversationID, userID), update, false, options.Update().SetUpsert(true))
 }
 
 func (s *seqUserMongo) GetUserReadSeq(ctx context.Context, conversationID string, userID string) (int64, error) {

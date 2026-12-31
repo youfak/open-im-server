@@ -95,6 +95,12 @@ func (s *seqUserCacheRedis) SetUserMinSeqs(ctx context.Context, userID string, s
 	keys := make([]string, 0, len(seqs))
 	for conversationID, seq := range seqs {
 		if err := s.mgo.SetUserMinSeq(ctx, conversationID, userID, seq); err != nil {
+			// Invalidate the keys whose database write already succeeded so the
+			// cache cannot keep serving a stale lower watermark after a partial
+			// failure.
+			if len(keys) > 0 {
+				_ = DeleteCacheBySlot(ctx, s.rocks, keys)
+			}
 			return err
 		}
 		keys = append(keys, s.getSeqUserMinSeqKey(conversationID, userID))

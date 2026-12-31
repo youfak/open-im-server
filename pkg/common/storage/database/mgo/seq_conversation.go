@@ -95,7 +95,23 @@ func (s *seqConversationMongo) GetMinSeq(ctx context.Context, conversationID str
 }
 
 func (s *seqConversationMongo) SetMinSeq(ctx context.Context, conversationID string, seq int64) error {
-	return s.setSeq(ctx, conversationID, seq, "min_seq")
+	if err := validateWatermarkNonNegative(seq); err != nil {
+		return err
+	}
+	// GetMaxSeq reads MongoDB directly; the in-memory/Redis pre-allocated
+	// cursor must never decide the legal boundary.
+	maxSeq, err := s.GetMaxSeq(ctx, conversationID)
+	if err != nil {
+		return err
+	}
+	if err := validateMinSeqBound(seq, maxSeq); err != nil {
+		return err
+	}
+	// One atomic statement: $max raises the stored min_seq only and creates the
+	// document when it does not exist yet, so there is no read-then-write window
+	// in which a concurrent writer could move the watermark backwards.
+	update := monotonicMinSeqUpdate(seq, bson.M{"conversation_id": conversationID, "max_seq": int64(0)})
+	return mongoutil.UpdateOne(ctx, s.coll, seqConversationIdentityFilter(conversationID), update, false, options.Update().SetUpsert(true))
 }
 
 func (s *seqConversationMongo) GetConversation(ctx context.Context, conversationID string) (*model.SeqConversation, error) {

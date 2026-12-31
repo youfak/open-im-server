@@ -699,16 +699,9 @@ func (db *commonMsgDatabase) GetRandBeforeMsg(ctx context.Context, ts int64, lim
 }
 
 func (db *commonMsgDatabase) SetMinSeq(ctx context.Context, conversationID string, seq int64) error {
-	dbSeq, err := db.seqConversation.GetMinSeq(ctx, conversationID)
-	if err != nil {
-		if errors.Is(errs.Unwrap(err), redis.Nil) {
-			return nil
-		}
-		return err
-	}
-	if dbSeq >= seq {
-		return nil
-	}
+	// Monotonicity and the upper bound are enforced by the storage layer
+	// against MongoDB, so the Redis cache must not decide whether a write
+	// happens (ADR 0022 §2.2).
 	return db.seqConversation.SetMinSeq(ctx, conversationID, seq)
 }
 
