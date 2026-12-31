@@ -135,11 +135,17 @@ func (m *msgServer) modifyStreamMessage(ctx context.Context, conversationID stri
 
 // GetStreamMsg returns a stream message of a conversation the caller takes part in.
 func (m *msgServer) GetStreamMsg(ctx context.Context, req *msg.GetStreamMsgReq) (*msg.GetStreamMsgResp, error) {
-	if _, err := m.ownedConversation(ctx, req.ConversationID, mcontext.GetOpUserID(ctx)); err != nil {
+	opUserID := mcontext.GetOpUserID(ctx)
+	if _, err := m.ownedConversation(ctx, req.ConversationID, opUserID); err != nil {
 		return nil, err
 	}
 	value, err := m.StreamMsgDatabase.GetStreamMsg(ctx, req.ConversationID, req.ClientMsgID)
 	if err == nil {
+		// The stream cache keeps the original packets of the message, so the
+		// source message must still be visible before any packet is returned.
+		if _, err := m.visibleStreamSource(ctx, req.ConversationID, req.ClientMsgID, req.Seq, opUserID); err != nil {
+			return nil, err
+		}
 		resp := msg.GetStreamMsgResp{
 			UserID:  value.SendUserID,
 			Packets: make([]string, 0, len(value.Packets)),
@@ -167,19 +173,9 @@ func (m *msgServer) GetStreamMsg(ctx context.Context, req *msg.GetStreamMsgReq) 
 	if req.Seq <= 0 || errs.ErrRecordNotFound.Is(err) == false {
 		return nil, err
 	}
-	msgs, err := m.MsgDatabase.GetMessageBySeqs(ctx, req.ConversationID, mcontext.GetOpUserID(ctx), []int64{req.Seq})
+	msgData, err := m.visibleStreamSource(ctx, req.ConversationID, req.ClientMsgID, req.Seq, opUserID)
 	if err != nil {
 		return nil, err
-	}
-	if len(msgs) == 0 || msgs[0] == nil {
-		return nil, errs.ErrRecordNotFound.WrapMsg("stream message not found")
-	}
-	msgData := msgs[0]
-	if msgData.ClientMsgID != req.ClientMsgID {
-		return nil, errs.ErrRecordNotFound.WrapMsg("stream message id not match")
-	}
-	if msgData.ContentType != constant.Stream {
-		return nil, errs.ErrNoPermission.WrapMsg("stream message content type not match")
 	}
 	var elem apistruct.StreamMsgElem
 	if len(msgData.Content) > 0 {
@@ -198,4 +194,53 @@ func (m *msgServer) GetStreamMsg(ctx context.Context, req *msg.GetStreamMsgReq) 
 		resp.DeadlineTime = msgData.SendTime + StreamTimeoutEndMillisecond
 	}
 	return resp, nil
+}
+
+// visibleStreamSource returns the message a stream message belongs to, but
+// only when userID may still see it.
+//
+// The stream cache keeps the original packets of a message, so once the
+// source message has been revoked or deleted the cached packets must not be
+// served any more (AGENTS.md section 39, ADR 0021 section 14.1). The source
+// is read through the filtered read path, which rewrites a revoked message
+// into a revocation notification, and every failure refuses the request
+// instead of falling back to the cached content.
+func (m *msgServer) visibleStreamSource(ctx context.Context, conversationID string, clientMsgID string, seq int64, userID string) (*sdkws.MsgData, error) {
+	if seq <= 0 {
+		resolved, err := m.MsgDatabase.GetMessageSeq(ctx, conversationID, clientMsgID)
+		if err != nil {
+			return nil, err
+		}
+		seq = resolved
+	}
+	if seq <= 0 {
+		return nil, errs.ErrRecordNotFound.WrapMsg("stream message not found")
+	}
+	msgs, err := m.MsgDatabase.GetMessageBySeqs(ctx, conversationID, userID, []int64{seq})
+	if err != nil {
+		return nil, err
+	}
+	if len(msgs) == 0 || msgs[0] == nil {
+		return nil, errs.ErrRecordNotFound.WrapMsg("stream message not found")
+	}
+	source := msgs[0]
+	if source.ClientMsgID != clientMsgID {
+		return nil, errs.ErrRecordNotFound.WrapMsg("stream message id not match")
+	}
+	// A revoked message is rewritten into a revocation notification, so it
+	// never passes this check.
+	if source.ContentType != constant.Stream {
+		return nil, errs.ErrNoPermission.WrapMsg("stream message content type not match")
+	}
+	if source.Status == constant.MsgDeleted || source.Status == constant.MsgStatusHasDeleted {
+		return nil, errs.ErrRecordNotFound.WrapMsg("stream message not found")
+	}
+	filtered, err := m.filterHidden(ctx, conversationID, userID, []*sdkws.MsgData{source})
+	if err != nil {
+		return nil, err
+	}
+	if len(filtered) == 0 || filtered[0] == nil {
+		return nil, errs.ErrRecordNotFound.WrapMsg("stream message not found")
+	}
+	return filtered[0], nil
 }
