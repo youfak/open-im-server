@@ -160,6 +160,10 @@ const (
 	revokeExecutionNotAttempted revokeExecution = "not_attempted"
 	revokeExecutionSucceeded    revokeExecution = "succeeded"
 	revokeExecutionFailed       revokeExecution = "failed"
+	// revokeExecutionIdempotent marks an authorized revocation of a message
+	// that already carried a revocation record: nothing was written and no
+	// notification was sent.
+	revokeExecutionIdempotent revokeExecution = "idempotent_noop"
 )
 
 // logRevokeAudit writes the audit record of one revocation. It records the
