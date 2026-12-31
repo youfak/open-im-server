@@ -170,3 +170,61 @@ func TestRedactSecretsKeepsShortDottedText(t *testing.T) {
 		t.Fatalf("RedactSecrets changed non-secret text: %q -> %q", in, got)
 	}
 }
+
+// The non-eyJ JWT rule requires all three base64url segments to be at least 16
+// characters, so a Go package path or dotted identifier whose segments are
+// shorter than that must survive redaction unchanged.
+func TestRedactSecretsKeepsDottedGoPackagePath(t *testing.T) {
+	in := "openimsdk.protocol.constant.PlatformID"
+	got := RedactSecrets(in)
+	if got != in {
+		t.Fatalf("RedactSecrets changed a dotted Go package path: %q -> %q", in, got)
+	}
+}
+
+// The bare Bearer rule requires at least 16 token characters, so ordinary
+// English prose that merely contains the word "bearer" must survive redaction
+// unchanged.
+func TestRedactSecretsKeepsProseMentioningBearer(t *testing.T) {
+	in := "the bearer this message"
+	got := RedactSecrets(in)
+	if got != in {
+		t.Fatalf("RedactSecrets changed English prose: %q -> %q", in, got)
+	}
+}
+
+// A non-eyJ JWT whose three base64url segments are each at least 16 characters
+// must still be masked as a single marker.
+func TestRedactSecretsMasksLongNonEyJJWT(t *testing.T) {
+	const token = "SENTINEL-HEADER-Abc1234567890.SENTINEL-PAYLOAD-XyZ1234567890.SENTINEL-SIGNATURE-QwErTy1234"
+	got := RedactSecrets("gateway rejected " + token)
+	if strings.Contains(got, "SENTINEL") {
+		t.Fatalf("RedactSecrets leaked a non-eyJ JWT segment: %q", got)
+	}
+	if got != "gateway rejected [REDACTED_JWT]" {
+		t.Fatalf("RedactSecrets = %q, want the JWT replaced", got)
+	}
+}
+
+// A keyed "Authorization: Bearer <x>" value is matched by kvSecretPattern
+// through bearerValuePattern, which carries no minimum token length, so a short
+// token is still fully redacted.
+func TestRedactSecretsKeyedBearerHasNoLengthFloor(t *testing.T) {
+	got := RedactSecrets("Authorization: Bearer short")
+	if got != "Authorization: [REDACTED]" {
+		t.Fatalf("RedactSecrets = %q, want Authorization: [REDACTED]", got)
+	}
+}
+
+// A bare "Bearer <token>" credential whose token is at least 16 characters is
+// still masked when no key name is present.
+func TestRedactSecretsMasksLongBareBearer(t *testing.T) {
+	const opaque = "SENTINEL-BEARER-TOKEN-1"
+	got := RedactSecrets("sent with Bearer " + opaque + " upstream")
+	if strings.Contains(got, opaque) || strings.Contains(got, "SENTINEL") {
+		t.Fatalf("RedactSecrets leaked the bare bearer token: %q", got)
+	}
+	if got != "sent with Bearer [REDACTED] upstream" {
+		t.Fatalf("RedactSecrets = %q, want the bearer token replaced", got)
+	}
+}

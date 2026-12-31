@@ -294,14 +294,21 @@ var (
 	kvSecretPattern = regexp.MustCompile(
 		`(?i)(` + credentialKeyPattern + `)\b("?\s*[=:]\s*)(` + bearerValuePattern + `|"[^"]*"|'[^']*'|[^\s,;)\]}]+)`)
 	// bearerPattern masks a "Bearer <token>" credential that has no key name in
-	// front of it.
-	bearerPattern = regexp.MustCompile(`(?i)\b(bearer)(\s+)([A-Za-z0-9._~+/=-]{4,})`)
+	// front of it. The token must be at least 16 characters so that ordinary
+	// English prose such as "the bearer this message" is not masked. A keyed
+	// "Authorization: Bearer <x>" is matched by kvSecretPattern through
+	// bearerValuePattern, which has no length floor, so "Authorization: Bearer
+	// short" is still fully redacted.
+	bearerPattern = regexp.MustCompile(`(?i)\b(bearer)(\s+)([A-Za-z0-9._~+/=-]{16,})`)
 	jwtPattern    = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*`)
 	// extendedJWTSecretPattern matches a JWT whose header is not base64url of
-	// `{"` and therefore does not start with "eyJ". Requiring three long
-	// base64url segments keeps host names, version numbers and other dotted
-	// identifiers out of the mask.
-	extendedJWTSecretPattern = regexp.MustCompile(`\b[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	// `{"` and therefore does not start with "eyJ". Requiring three base64url
+	// segments of at least 16 characters keeps host names, version numbers, Go
+	// package paths and other dotted identifiers such as
+	// "openimsdk.protocol.constant.PlatformID" out of the mask: the header,
+	// payload and signature of a real JWT are all far longer than 16 characters
+	// (an HS256 signature alone is about 43 characters).
+	extendedJWTSecretPattern = regexp.MustCompile(`\b[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b`)
 )
 
 type redactedError struct{ msg string }
