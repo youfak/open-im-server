@@ -369,8 +369,18 @@ func (c *conversationServer) SetConversations(ctx context.Context, req *pbconver
 	conversation.GroupID = req.Conversation.GroupID
 	conversation.CreateTime = time.Now()
 
+	// The protected fields of the request are decided before anything is
+	// written: an explicit attempt to change a server authoritative value
+	// refuses the whole batch.
+	if err := guardProtectedConversationFields(ctx, "SetConversations", req.Conversation, req.UserIDs, conversationMap); err != nil {
+		return nil, err
+	}
+
 	m, conversation, err := UpdateConversationsMap(ctx, req)
 	if err != nil {
+		return nil, err
+	}
+	if err := onlyUpdatableFields(m); err != nil {
 		return nil, err
 	}
 
@@ -711,6 +721,9 @@ func (c *conversationServer) UpdateConversation(ctx context.Context, req *pbconv
 		}
 	}
 	if m := updateConversationFields(req); len(m) > 0 {
+		if err := onlyUpdatableFields(m); err != nil {
+			return nil, err
+		}
 		if err := c.conversationDatabase.UpdateUsersConversationField(ctx, req.UserIDs, req.ConversationID, m); err != nil {
 			return nil, err
 		}
