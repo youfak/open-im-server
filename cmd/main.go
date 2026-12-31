@@ -36,6 +36,7 @@ import (
 	"github.com/openimsdk/open-im-server/v3/internal/rpc/third"
 	"github.com/openimsdk/open-im-server/v3/internal/rpc/user"
 	"github.com/openimsdk/open-im-server/v3/internal/tools/cron"
+	"github.com/openimsdk/open-im-server/v3/internal/webhookupgrade"
 	"github.com/openimsdk/open-im-server/v3/pkg/authverify"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/prommetrics"
@@ -64,7 +65,7 @@ func main() {
 	)
 	flag.StringVar(&configPath, "c", "", "config path")
 	flag.IntVar(&index, "i", 0, "start index")
-	flag.BoolVar(&preflightMode, "preflight", false, "report what an upgrade changes for the cross-instance rpc entry and exit")
+	flag.BoolVar(&preflightMode, "preflight", false, "report what an upgrade changes for the cross-instance rpc entry and the BeforeMsgModify webhook and exit")
 	flag.Parse()
 	if configPath == "" {
 		_, _ = fmt.Fprintln(os.Stderr, "config path is empty")
@@ -553,10 +554,11 @@ func startRedisServerRegister(ctx context.Context, cfg *serverConfig, client dis
 }
 
 // preflight reports what an upgrade to this build changes for the
-// cross-instance rpc entry, without starting any service. It returns the
-// process exit code: 1 when this build would refuse to start with the
-// entry configuration, 0 otherwise. A warning does not fail the check:
-// it reports a behaviour change or an untreated risk the operator decides on.
+// cross-instance rpc entry and for the BeforeMsgModify webhook, without
+// starting any service. It returns the process exit code: 1 when this build
+// would refuse to start with the entry configuration, 0 otherwise. A warning
+// does not fail the check: it reports a behaviour change or an untreated risk
+// the operator decides on.
 func preflight(configPath string, out io.Writer) int {
 	data, err := os.ReadFile(filepath.Join(configPath, config.ShareFileName))
 	if err != nil {
@@ -568,9 +570,35 @@ func preflight(configPath string, out io.Writer) int {
 		fmt.Fprintf(out, "preflight: parse %s: %v\n", config.ShareFileName, err)
 		return 1
 	}
+	findings = append(findings, webhookUpgradeFindings(configPath, out)...)
 	fmt.Fprint(out, internalrpc.Report(findings))
 	if internalrpc.HasBlocking(findings) {
 		return 1
 	}
 	return 0
+}
+
+// webhookUpgradeFindings reports what an upgrade changes for the webhook
+// callbacks. A missing or unparsable webhooks document is never fatal here:
+// DEC-39 requires upgrade detection and a migration note, not a new start-up
+// gate, and every service loads the document itself.
+func webhookUpgradeFindings(configPath string, out io.Writer) []internalrpc.Finding {
+	data, err := os.ReadFile(filepath.Join(configPath, config.WebhooksConfigFileName))
+	if err != nil {
+		return []internalrpc.Finding{{
+			Severity: internalrpc.SeverityInfo,
+			Code:     webhookupgrade.CodeWebhooksDocumentAbsent,
+			Detail:   "no " + config.WebhooksConfigFileName + " in the configuration directory: no webhook callback is configured, so the DEC-39 field whitelist changes nothing",
+		}}
+	}
+	findings, err := webhookupgrade.DiagnoseDocument(data)
+	if err != nil {
+		fmt.Fprintf(out, "preflight: parse %s: %v\n", config.WebhooksConfigFileName, err)
+		return []internalrpc.Finding{{
+			Severity: internalrpc.SeverityWarning,
+			Code:     webhookupgrade.CodeWebhooksDocumentUnreadable,
+			Detail:   "the webhook configuration could not be parsed by this build, so the BeforeMsgModify upgrade check could not run",
+		}}
+	}
+	return findings
 }

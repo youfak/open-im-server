@@ -104,3 +104,60 @@ func TestPreflightFailsOnAMissingConfiguration(t *testing.T) {
 		t.Fatalf("output = %q, want a read failure", out.String())
 	}
 }
+
+func writeWebhooksConfig(t *testing.T, dir, document string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, config.WebhooksConfigFileName), []byte(document), 0o600); err != nil {
+		t.Fatalf("write webhooks config returned %v", err)
+	}
+}
+
+func TestPreflightReportsAnAbsentWebhooksDocument(t *testing.T) {
+	var out bytes.Buffer
+	if code := preflight(writeShareConfig(t, preflightLegacyDocument), &out); code != 0 {
+		t.Fatalf("exit code = %d, want 0; output %q", code, out.String())
+	}
+	if !strings.Contains(out.String(), "webhooks_document_absent") {
+		t.Fatalf("output = %q, want webhooks_document_absent", out.String())
+	}
+}
+
+func TestPreflightReportsAnEnabledBeforeMsgModifyCallback(t *testing.T) {
+	dir := writeShareConfig(t, preflightLegacyDocument)
+	writeWebhooksConfig(t, dir, "beforeMsgModify:\n  enable: true\n  timeout: 5\n  failedContinue: true\n")
+	var out bytes.Buffer
+	if code := preflight(dir, &out); code != 0 {
+		t.Fatalf("exit code = %d, want 0; output %q", code, out.String())
+	}
+	for _, want := range []string{"before_msg_modify_enabled", "clientMsgID", "serverMsgID"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("output = %q, want %s", out.String(), want)
+		}
+	}
+}
+
+func TestPreflightReportsADisabledBeforeMsgModifyCallback(t *testing.T) {
+	dir := writeShareConfig(t, preflightLegacyDocument)
+	writeWebhooksConfig(t, dir, "beforeMsgModify:\n  enable: false\n")
+	var out bytes.Buffer
+	if code := preflight(dir, &out); code != 0 {
+		t.Fatalf("exit code = %d, want 0; output %q", code, out.String())
+	}
+	if !strings.Contains(out.String(), "before_msg_modify_disabled") {
+		t.Fatalf("output = %q, want before_msg_modify_disabled", out.String())
+	}
+}
+
+func TestPreflightReportsAnUnparsableWebhooksDocument(t *testing.T) {
+	dir := writeShareConfig(t, preflightLegacyDocument)
+	writeWebhooksConfig(t, dir, "beforeMsgModify: [unclosed\n")
+	var out bytes.Buffer
+	if code := preflight(dir, &out); code != 0 {
+		t.Fatalf("exit code = %d, want 0; output %q", code, out.String())
+	}
+	for _, want := range []string{"preflight: parse " + config.WebhooksConfigFileName, "webhooks_document_unreadable"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("output = %q, want %s", out.String(), want)
+		}
+	}
+}
