@@ -125,7 +125,7 @@ func (st *StressTest) PostRequest(ctx context.Context, url string, reqbody any) 
 	// Marshal body
 	jsonBody, err := json.Marshal(reqbody)
 	if err != nil {
-		log.ZError(ctx, "Failed to marshal request body", err, "url", url, "reqbody", reqbody)
+		log.ZError(ctx, "Failed to marshal request body", err, logsafe.Join([]any{"url", url}, logsafe.BytesLenFields("requestBytes", jsonBody))...)
 		return nil, err
 	}
 
@@ -143,7 +143,7 @@ func (st *StressTest) PostRequest(ctx context.Context, url string, reqbody any) 
 
 	resp, err := st.HttpClient.Do(req)
 	if err != nil {
-		log.ZError(ctx, "Failed to send request", err, "url", url, "reqbody", reqbody)
+		log.ZError(ctx, "Failed to send request", err, logsafe.Join([]any{"url", url}, logsafe.BytesLenFields("requestBytes", jsonBody))...)
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -156,13 +156,13 @@ func (st *StressTest) PostRequest(ctx context.Context, url string, reqbody any) 
 
 	var baseResp BaseResp
 	if err := json.Unmarshal(respBody, &baseResp); err != nil {
-		log.ZError(ctx, "Failed to unmarshal response body", err, "url", url, "respBody", string(respBody))
+		log.ZError(ctx, "Failed to unmarshal response body", err, logsafe.Join([]any{"url", url}, logsafe.BytesLenFields("responseBytes", respBody))...)
 		return nil, err
 	}
 
 	if baseResp.ErrCode != 0 {
 		err = fmt.Errorf(baseResp.ErrMsg)
-		log.ZError(ctx, "Failed to send request", err, "url", url, "reqbody", reqbody, "resp", baseResp)
+		log.ZError(ctx, "Failed to send request", fmt.Errorf("request failed with errCode %d", baseResp.ErrCode), logsafe.Join([]any{"url", url, "errCode", baseResp.ErrCode, "errMsgPresent", baseResp.ErrMsg != ""}, logsafe.BytesLenFields("requestBytes", jsonBody), logsafe.BytesLenFields("responseBytes", respBody), logsafe.BytesLenFields("dataBytes", baseResp.Data))...)
 		return nil, err
 	}
 
