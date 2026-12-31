@@ -81,16 +81,16 @@ func assertFieldKeys(t *testing.T, m map[string]any, wantKeys ...string) {
 	}
 	for key := range m {
 		if _, ok := want[key]; !ok {
-			t.Errorf("unexpected log key %q", key)
+			t.Fatalf("unexpected log key %q", key)
 		}
 	}
 	for key := range want {
 		if _, ok := m[key]; !ok {
-			t.Errorf("missing log key %q", key)
+			t.Fatalf("missing log key %q", key)
 		}
 	}
 	if len(m) != len(want) {
-		t.Errorf("log key count = %d, want %d", len(m), len(want))
+		t.Fatalf("log key count = %d, want %d", len(m), len(want))
 	}
 }
 
