@@ -563,6 +563,16 @@ func (m *AttachmentMongo) GetObject(ctx context.Context, objectID string) (*Atta
 // UpdateObjectState refuses a rolled-back write with a version guard in the
 // update filter, so a stale snapshot restored from a backup can never put an
 // object back into a downloadable state.
+//
+// The conditional update is the compare-and-swap itself: the stored
+// lifecycle_version must be strictly lower (or absent) for the filter to
+// match. Only a matched update proves this write won the CAS and persisted;
+// counting documents whose lifecycle_version equals the requested one cannot
+// tell "this write just stored it" from "the object was already at that
+// version", which would turn an equal-version write into a false success and
+// let every concurrent writer of the same next version report success. When
+// the update does not match, the object is still read once so a missing
+// object keeps reporting ErrNotFound instead of ErrConflict.
 func (m *AttachmentMongo) UpdateObjectState(ctx context.Context, o *AttachmentObject) error {
 	filter := bson.M{
 		"object_id": o.ObjectID,
@@ -580,17 +590,11 @@ func (m *AttachmentMongo) UpdateObjectState(ctx context.Context, o *AttachmentOb
 		"lifecycle_version":       o.LifecycleVersion,
 		"updated_at":              o.UpdatedAt,
 	}}
-	if err := mongoutil.UpdateOne(ctx, m.objects, filter, update, false); err != nil {
+	result, err := mongoutil.UpdateOneResult(ctx, m.objects, filter, update)
+	if err != nil {
 		return wrapStoreError("update attachment object", err)
 	}
-	matched, err := m.objects.CountDocuments(ctx, bson.M{
-		"object_id":         o.ObjectID,
-		"lifecycle_version": o.LifecycleVersion,
-	})
-	if err != nil {
-		return wrapStoreError("verify attachment object update", err)
-	}
-	if matched > 0 {
+	if result.MatchedCount > 0 {
 		return nil
 	}
 	if _, getErr := m.GetObject(ctx, o.ObjectID); getErr != nil {
