@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"google.golang.org/grpc"
@@ -44,10 +45,12 @@ const (
 
 // recordingConn records what the entry actually invoked and under which identity.
 type recordingConn struct {
-	calls    int
-	method   string
-	opUserID string
-	admin    bool
+	calls       int
+	method      string
+	opUserID    string
+	admin       bool
+	deadlineSet bool
+	deadlineIn  time.Duration
 }
 
 func (c *recordingConn) Invoke(ctx context.Context, method string, _ any, _ any, _ ...grpc.CallOption) error {
@@ -55,6 +58,10 @@ func (c *recordingConn) Invoke(ctx context.Context, method string, _ any, _ any,
 	c.method = method
 	c.opUserID = mcontext.GetOpUserID(ctx)
 	c.admin = authverify.IsAdmin(ctx)
+	if deadline, ok := ctx.Deadline(); ok {
+		c.deadlineSet = true
+		c.deadlineIn = time.Until(deadline)
+	}
 	return nil
 }
 
@@ -98,6 +105,11 @@ func entryShare(cred config.InternalRPCCredential) config.Share {
 		Enabled:     true,
 		Self:        cred.ID,
 		Credentials: []config.InternalRPCCredential{cred},
+		// httptest.NewRequest reports the peer as 192.0.2.1:1234.
+		AllowSourceCIDRs:   []string{"192.0.2.0/24"},
+		RateLimitPerSecond: 100,
+		RateLimitBurst:     10,
+		InvokeTimeoutMs:    5000,
 	}
 	return share
 }
@@ -237,6 +249,71 @@ func TestDisabledEntryIsNotRegistered(t *testing.T) {
 	}
 	if conn.calls != 0 {
 		t.Fatalf("handler invoked %d times, want 0", conn.calls)
+	}
+}
+
+func TestEntryRefusesASourceOutsideTheAllowlist(t *testing.T) {
+	share := entryShare(config.InternalRPCCredential{
+		ID:           "node-a",
+		Secret:       entrySecret,
+		AllowMethods: []string{entryMethod},
+	})
+	share.InternalRPC.AllowSourceCIDRs = []string{"198.51.100.0/24"}
+	r, conn := newEntryEngine(t, share)
+	w := postInvoke(t, r, inprocess.InvokeRequest{Service: entryService, Method: entryMethod, Secret: entrySecret})
+	if code := responseErrCode(t, w); code == 0 {
+		t.Fatalf("the call from a source outside the allowlist was allowed; body %s", w.Body.String())
+	}
+	if conn.calls != 0 {
+		t.Fatalf("handler invoked %d times, want 0", conn.calls)
+	}
+	if strings.Contains(w.Body.String(), entrySecret) {
+		t.Fatal("the response leaked the credential secret")
+	}
+}
+
+func TestEntryRefusesWhenTheCredentialBudgetIsSpent(t *testing.T) {
+	share := entryShare(config.InternalRPCCredential{
+		ID:           "node-a",
+		Secret:       entrySecret,
+		AllowMethods: []string{entryMethod},
+	})
+	share.InternalRPC.RateLimitBurst = 1
+	r, conn := newEntryEngine(t, share)
+	req := inprocess.InvokeRequest{Service: entryService, Method: entryMethod, Secret: entrySecret}
+	first := postInvoke(t, r, req)
+	if code := responseErrCode(t, first); code != 0 {
+		t.Fatalf("the first call was refused; body %s", first.Body.String())
+	}
+	second := postInvoke(t, r, req)
+	if code := responseErrCode(t, second); code == 0 {
+		t.Fatalf("the second call was allowed; body %s", second.Body.String())
+	}
+	if conn.calls != 1 {
+		t.Fatalf("handler invoked %d times, want 1", conn.calls)
+	}
+}
+
+func TestEntryBoundsTheRelayedCall(t *testing.T) {
+	share := entryShare(config.InternalRPCCredential{
+		ID:           "node-a",
+		Secret:       entrySecret,
+		AllowMethods: []string{entryMethod},
+	})
+	share.InternalRPC.InvokeTimeoutMs = 3000
+	r, conn := newEntryEngine(t, share)
+	w := postInvoke(t, r, inprocess.InvokeRequest{Service: entryService, Method: entryMethod, Secret: entrySecret})
+	if code := responseErrCode(t, w); code != 0 {
+		t.Fatalf("errCode = %d, want 0; body %s", code, w.Body.String())
+	}
+	if conn.calls != 1 {
+		t.Fatalf("handler invoked %d times, want 1", conn.calls)
+	}
+	if !conn.deadlineSet {
+		t.Fatal("the relayed call carried no deadline")
+	}
+	if conn.deadlineIn <= 0 || conn.deadlineIn > 3*time.Second {
+		t.Fatalf("deadline in %v, want (0, 3s]", conn.deadlineIn)
 	}
 }
 

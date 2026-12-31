@@ -395,11 +395,25 @@ data:
     #     allowlisted here;
     #   - allowAssertOpUserID and allowAssertAdmin stay false unless a listed method
     #     needs the asserted identity, and an assertion that is not allowed is refused.
-    # The entry shares the public API port, so restrict it at the network layer too.
+    # The entry shares the public API port, so the source addresses are restricted
+    # in the process as well: allowSourceCIDRs is required when the entry is enabled.
     internalRpc:
       enabled: false
       self: ""
       credentials: []
+      # allowSourceCIDRs restricts the transport peer addresses the entry accepts.
+      # It must not be empty when the entry is enabled and a catch-all prefix such
+      # as 0.0.0.0/0 is refused: an unrestricted entry does not satisfy the network
+      # scope condition. A forwarded header is never consulted.
+      allowSourceCIDRs: []
+      # rateLimitPerSecond and rateLimitBurst bound the calls one credential may
+      # make (1 to 10000 each). Both are required when the entry is enabled.
+      rateLimitPerSecond: 0
+      rateLimitBurst: 0
+      # invokeTimeoutMs bounds one relayed call (1 to 14000). It must stay below the
+      # caller side timeout of 15s, otherwise the peer answers a caller that already
+      # gave up.
+      invokeTimeoutMs: 0
 
     # permissions: explicit grants of fine-grained administrative permissions.
     # Every permission is denied until it is granted here; an administrator

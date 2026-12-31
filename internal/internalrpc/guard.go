@@ -26,7 +26,11 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"math"
+	"net"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
 )
@@ -36,6 +40,17 @@ import (
 // authorization model bypassable.
 const MinSecretLength = 32
 
+const (
+	// MaxInvokeTimeoutMs is the longest relayed call the entry accepts. The
+	// published caller gives up after 15s (inprocess.remoteInvokeTimeout), so
+	// a longer server side timeout could only answer a caller that already left.
+	MaxInvokeTimeoutMs = 14000
+	// MaxRateLimitPerSecond and MaxRateLimitBurst bound the configured limiter,
+	// so a mistyped limit cannot silently remove the limit.
+	MaxRateLimitPerSecond = 10000
+	MaxRateLimitBurst     = 10000
+)
+
 // Errors returned by the guard.
 var (
 	ErrDisabled            = errors.New("internal rpc entry is disabled")
@@ -43,6 +58,8 @@ var (
 	ErrUnknownCredential   = errors.New("internal rpc credential is not accepted")
 	ErrMethodNotAllowed    = errors.New("internal rpc method is not allowed for this credential")
 	ErrAssertionNotAllowed = errors.New("internal rpc identity assertion is not allowed for this credential")
+	ErrSourceNotAllowed    = errors.New("internal rpc source address is not allowed")
+	ErrRateLimited         = errors.New("internal rpc call rate is limited")
 )
 
 // forbiddenMethodSuffixes lists method names that can never be reached through
@@ -117,6 +134,12 @@ type Guard struct {
 	enabled bool
 	self    *Credential
 	list    []*Credential
+
+	sources  []*net.IPNet
+	timeout  time.Duration
+	limiters map[string]*limiter
+	mu       sync.Mutex
+	now      func() time.Time
 }
 
 // New validates the configuration and builds the guard. A disabled entry
@@ -132,6 +155,26 @@ func New(share config.Share) (*Guard, error) {
 	if len(cfg.Credentials) == 0 {
 		return nil, fmt.Errorf("%w: enabled but no credential is configured", ErrInvalidConfig)
 	}
+	// An enabled entry must satisfy every enabling condition in configuration,
+	// so a missing network scope, rate limit or timeout stops the process
+	// instead of starting an entry that is only partly guarded.
+	sources, err := parseSourceCIDRs(cfg.AllowSourceCIDRs)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+	}
+	if cfg.RateLimitPerSecond <= 0 || cfg.RateLimitPerSecond > MaxRateLimitPerSecond {
+		return nil, fmt.Errorf("%w: rateLimitPerSecond must be between 1 and %d", ErrInvalidConfig, MaxRateLimitPerSecond)
+	}
+	if cfg.RateLimitBurst <= 0 || cfg.RateLimitBurst > MaxRateLimitBurst {
+		return nil, fmt.Errorf("%w: rateLimitBurst must be between 1 and %d", ErrInvalidConfig, MaxRateLimitBurst)
+	}
+	if cfg.InvokeTimeoutMs <= 0 || cfg.InvokeTimeoutMs > MaxInvokeTimeoutMs {
+		return nil, fmt.Errorf("%w: invokeTimeoutMs must be between 1 and %d", ErrInvalidConfig, MaxInvokeTimeoutMs)
+	}
+	g.sources = sources
+	g.timeout = time.Duration(cfg.InvokeTimeoutMs) * time.Millisecond
+	g.limiters = make(map[string]*limiter, len(cfg.Credentials))
+	g.now = time.Now
 	seenIDs := make(map[string]struct{}, len(cfg.Credentials))
 	seenSecrets := make(map[string]struct{}, len(cfg.Credentials))
 	byID := make(map[string]*Credential, len(cfg.Credentials))
@@ -179,6 +222,7 @@ func New(share config.Share) (*Guard, error) {
 		}
 		g.list = append(g.list, cred)
 		byID[id] = cred
+		g.limiters[id] = &limiter{perSecond: float64(cfg.RateLimitPerSecond), burst: float64(cfg.RateLimitBurst)}
 	}
 	self := strings.TrimSpace(cfg.Self)
 	if self == "" {
@@ -281,4 +325,118 @@ func validateMethod(method string) error {
 		return fmt.Errorf("method %q must name both a service and a method", method)
 	}
 	return nil
+}
+
+// CheckSource reports whether the entry accepts a call from remoteAddr. The
+// address is the transport peer address only: a forwarded header is never
+// trusted, because the entry is reached directly on the API port.
+func (g *Guard) CheckSource(remoteAddr string) error {
+	if !g.Enabled() {
+		return ErrDisabled
+	}
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return fmt.Errorf("%w: %q is not an ip address", ErrSourceNotAllowed, host)
+	}
+	for _, network := range g.sources {
+		if network.Contains(ip) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %s", ErrSourceNotAllowed, host)
+}
+
+// Allow consumes one call of the credential budget. The budget is per
+// process and per credential: a call that reaches another instance is
+// counted there, not here.
+func (g *Guard) Allow(credentialID string) error {
+	if !g.Enabled() {
+		return ErrDisabled
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	l, ok := g.limiters[credentialID]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrUnknownCredential, credentialID)
+	}
+	if !l.allow(g.now()) {
+		return fmt.Errorf("%w: credential %s", ErrRateLimited, credentialID)
+	}
+	return nil
+}
+
+// InvokeTimeout returns the bound of one relayed call, and zero when the
+// entry is disabled.
+func (g *Guard) InvokeTimeout() time.Duration {
+	if !g.Enabled() {
+		return 0
+	}
+	return g.timeout
+}
+
+// limiter is the token bucket of one credential.
+type limiter struct {
+	perSecond float64
+	burst     float64
+	tokens    float64
+	last      time.Time
+}
+
+func (l *limiter) allow(now time.Time) bool {
+	if l.last.IsZero() {
+		l.last = now
+		l.tokens = l.burst
+	}
+	if elapsed := now.Sub(l.last).Seconds(); elapsed > 0 {
+		l.tokens = math.Min(l.burst, l.tokens+elapsed*l.perSecond)
+		l.last = now
+	}
+	if l.tokens < 1 {
+		return false
+	}
+	l.tokens--
+	return true
+}
+
+// parseSourceCIDRs validates the source allowlist. An empty list, an empty
+// entry, an entry that is neither an ip nor a cidr, and a catch-all prefix
+// are all refused: none of them restricts the source, so none of them
+// satisfies the network scope condition.
+func parseSourceCIDRs(entries []string) ([]*net.IPNet, error) {
+	if len(entries) == 0 {
+		return nil, errors.New("allowSourceCIDRs must not be empty when the entry is enabled")
+	}
+	networks := make([]*net.IPNet, 0, len(entries))
+	for _, entry := range entries {
+		value := strings.TrimSpace(entry)
+		if value == "" {
+			return nil, errors.New("allowSourceCIDRs has an empty entry")
+		}
+		if ip := net.ParseIP(value); ip != nil {
+			suffix := "/32"
+			if ip.To4() == nil {
+				suffix = "/128"
+			}
+			_, network, err := net.ParseCIDR(value + suffix)
+			if err != nil {
+				return nil, fmt.Errorf("allowSourceCIDRs entry %q is not a usable address", value)
+			}
+			networks = append(networks, network)
+			continue
+		}
+		_, network, err := net.ParseCIDR(value)
+		if err != nil {
+			return nil, fmt.Errorf("allowSourceCIDRs entry %q is neither an ip nor a cidr", value)
+		}
+		if ones, _ := network.Mask.Size(); ones == 0 {
+			return nil, fmt.Errorf("allowSourceCIDRs entry %q matches every address", value)
+		}
+		networks = append(networks, network)
+	}
+	return networks, nil
 }

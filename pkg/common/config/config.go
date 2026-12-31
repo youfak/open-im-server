@@ -755,6 +755,19 @@ type InternalRPC struct {
 	Self string `yaml:"self"`
 	// Credentials is the set of caller credentials this instance accepts.
 	Credentials []InternalRPCCredential `yaml:"credentials"`
+	// AllowSourceCIDRs restricts the transport peer addresses the entry
+	// accepts. It must not be empty when the entry is enabled and a catch-all
+	// prefix is refused: an unrestricted entry does not satisfy the network
+	// scope condition. A forwarded header is never consulted.
+	AllowSourceCIDRs []string `yaml:"allowSourceCIDRs"`
+	// RateLimitPerSecond and RateLimitBurst bound the calls one credential may
+	// make. Both must be positive when the entry is enabled.
+	RateLimitPerSecond int `yaml:"rateLimitPerSecond"`
+	RateLimitBurst     int `yaml:"rateLimitBurst"`
+	// InvokeTimeoutMs bounds one relayed call. It must be positive and must
+	// stay below the caller side timeout, otherwise the peer answers after the
+	// caller already gave up.
+	InvokeTimeoutMs int `yaml:"invokeTimeoutMs"`
 }
 
 // InternalRPCCredential is one caller identity of the cross-instance entry.

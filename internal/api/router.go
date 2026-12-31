@@ -381,6 +381,13 @@ type internalApi struct {
 }
 
 func (x *internalApi) RpcInvoke(c *gin.Context) {
+	// The source check runs before the body is read: a caller outside the
+	// configured network scope must not make this process parse what it sends.
+	if err := x.checkSource(c); err != nil {
+		auditInternalRPCSource(c, err)
+		apiresp.GinError(c, servererrs.ErrNoPermission.WrapMsg("internal rpc refused"))
+		return
+	}
 	req, err := a2r.ParseRequestNotCheck[inprocess.InvokeRequest](c)
 	if err != nil {
 		apiresp.GinError(c, err)
@@ -405,6 +412,13 @@ func (x *internalApi) RpcInvoke(c *gin.Context) {
 		apiresp.GinError(c, servererrs.ErrNoPermission.WrapMsg("internal rpc refused"))
 		return
 	}
+	// The per credential budget is consumed after authentication, so a refusal
+	// is attributed to a known caller and never to an anonymous one.
+	if err := x.guard.Allow(cred.ID); err != nil {
+		auditInternalRPC(c, cred.ID, *req, err)
+		apiresp.GinError(c, servererrs.ErrNoPermission.WrapMsg("internal rpc refused"))
+		return
+	}
 	// An assertion the credential may not make is refused, not silently dropped:
 	// dropping it would run the method as an anonymous or non-administrator
 	// caller and hide the misconfiguration.
@@ -426,6 +440,10 @@ func (x *internalApi) RpcInvoke(c *gin.Context) {
 	if req.Admin {
 		ctx = authverify.WithTempAdmin(ctx)
 	}
+	// One relayed call is bounded: an unbounded relay would let a peer hold a
+	// goroutine and a connection for as long as the downstream method stalls.
+	ctx, cancel := context.WithTimeout(ctx, x.guard.InvokeTimeout())
+	defer cancel()
 	cc, err := x.client.GetConn(ctx, req.Service)
 	if err != nil {
 		apiresp.GinError(c, err)
@@ -458,6 +476,22 @@ func auditInternalRPC(c *gin.Context, credentialID string, req inprocess.InvokeR
 		return
 	}
 	log.ZInfo(c, "internal rpc entry allowed", fields...)
+}
+
+// checkSource reports whether the entry accepts a call from the transport
+// peer address. A forwarded header is never consulted: the entry is reached
+// directly on the API port, so such a header could only be caller controlled.
+func (x *internalApi) checkSource(c *gin.Context) error {
+	if x.guard == nil || !x.guard.Enabled() {
+		return internalrpc.ErrDisabled
+	}
+	return x.guard.CheckSource(c.Request.RemoteAddr)
+}
+
+// auditInternalRPCSource records a refusal that happened before the body was
+// read, so no request field is available.
+func auditInternalRPCSource(c *gin.Context, cause error) {
+	log.ZWarn(c, "internal rpc entry refused", cause, "entry", inprocess.BroadcastPath, "remoteAddr", c.Request.RemoteAddr)
 }
 
 // objectRoutePath is the media route whose URLs are embedded in messages and fetched without a token.
@@ -543,6 +577,7 @@ func setGinIsAdmin(imAdminUserID []string) gin.HandlerFunc {
 var Whitelist = []string{
 	"/auth/get_admin_token",
 	"/auth/parse_token",
-	// cross-instance rpc invoke authenticates with share.secret instead of token
+	// the cross-instance rpc entry carries no token: it authenticates with its
+	// own per-caller credentials and is only registered when it is enabled
 	inprocess.BroadcastPath,
 }

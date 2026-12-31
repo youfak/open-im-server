@@ -18,8 +18,10 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -32,9 +34,13 @@ const (
 func testShare(creds ...config.InternalRPCCredential) config.Share {
 	share := config.Share{Secret: "share-secret-is-not-a-credential"}
 	share.InternalRPC = config.InternalRPC{
-		Enabled:     true,
-		Self:        "node-a",
-		Credentials: creds,
+		Enabled:            true,
+		Self:               "node-a",
+		Credentials:        creds,
+		AllowSourceCIDRs:   []string{"192.0.2.0/24", "2001:db8::/32"},
+		RateLimitPerSecond: 100,
+		RateLimitBurst:     10,
+		InvokeTimeoutMs:    5000,
 	}
 	return share
 }
@@ -56,6 +62,15 @@ func TestNewDisabledEntryRefusesEverything(t *testing.T) {
 	}
 	if _, err := guard.Authenticate(testSecretA, testMethodA); !errors.Is(err, ErrDisabled) {
 		t.Fatalf("Authenticate error = %v, want ErrDisabled", err)
+	}
+	if err := guard.CheckSource("192.0.2.1:1234"); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("CheckSource error = %v, want ErrDisabled", err)
+	}
+	if err := guard.Allow("node-a"); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("Allow error = %v, want ErrDisabled", err)
+	}
+	if got := guard.InvokeTimeout(); got != 0 {
+		t.Fatalf("InvokeTimeout = %v, want 0", got)
 	}
 }
 
@@ -253,5 +268,191 @@ func TestIsWeakSecret(t *testing.T) {
 		if isWeakSecret(secret) {
 			t.Errorf("isWeakSecret(%q) = true, want false", secret)
 		}
+	}
+}
+
+func TestNewRejectsAnUnrestrictedSourceAllowlist(t *testing.T) {
+	cases := []struct {
+		name    string
+		entries []string
+	}{
+		{"no entry", nil},
+		{"empty entry", []string{""}},
+		{"blank entry", []string{"   "}},
+		{"not an address", []string{"peer.internal"}},
+		{"catch-all ipv4", []string{"0.0.0.0/0"}},
+		{"catch-all ipv6", []string{"::/0"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			share := testShare(testCredential("node-a", testSecretA, testMethodA))
+			share.InternalRPC.AllowSourceCIDRs = tc.entries
+			guard, err := New(share)
+			if err == nil {
+				t.Fatalf("New accepted the source allowlist %v, guard enabled=%v", tc.entries, guard.Enabled())
+			}
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("New error = %v, want ErrInvalidConfig", err)
+			}
+			if guard != nil {
+				t.Fatal("New returned a guard together with an error")
+			}
+		})
+	}
+}
+
+func TestNewRejectsAnUnusableRateLimitOrTimeout(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*config.InternalRPC)
+	}{
+		{"no rate", func(c *config.InternalRPC) { c.RateLimitPerSecond = 0 }},
+		{"negative rate", func(c *config.InternalRPC) { c.RateLimitPerSecond = -1 }},
+		{"rate above the bound", func(c *config.InternalRPC) { c.RateLimitPerSecond = MaxRateLimitPerSecond + 1 }},
+		{"no burst", func(c *config.InternalRPC) { c.RateLimitBurst = 0 }},
+		{"burst above the bound", func(c *config.InternalRPC) { c.RateLimitBurst = MaxRateLimitBurst + 1 }},
+		{"no timeout", func(c *config.InternalRPC) { c.InvokeTimeoutMs = 0 }},
+		{"timeout above the caller bound", func(c *config.InternalRPC) { c.InvokeTimeoutMs = MaxInvokeTimeoutMs + 1 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			share := testShare(testCredential("node-a", testSecretA, testMethodA))
+			tc.mutate(&share.InternalRPC)
+			guard, err := New(share)
+			if err == nil {
+				t.Fatalf("New accepted the configuration, guard enabled=%v", guard.Enabled())
+			}
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("New error = %v, want ErrInvalidConfig", err)
+			}
+		})
+	}
+}
+
+func TestCheckSource(t *testing.T) {
+	guard, err := New(testShare(testCredential("node-a", testSecretA, testMethodA)))
+	if err != nil {
+		t.Fatalf("New returned %v, want no error", err)
+	}
+	for _, addr := range []string{"192.0.2.1:1234", "192.0.2.1", "192.0.2.255:80", "2001:db8::1", "[2001:db8::1]:443"} {
+		if err := guard.CheckSource(addr); err != nil {
+			t.Errorf("CheckSource(%q) = %v, want no error", addr, err)
+		}
+	}
+	for _, addr := range []string{"198.51.100.1:1234", "203.0.113.7", "peer.internal:443", "", "192.0.2.1%eth0"} {
+		if err := guard.CheckSource(addr); !errors.Is(err, ErrSourceNotAllowed) {
+			t.Errorf("CheckSource(%q) = %v, want ErrSourceNotAllowed", addr, err)
+		}
+	}
+}
+
+func TestAllowConsumesTheCredentialBudget(t *testing.T) {
+	share := testShare(testCredential("node-a", testSecretA, testMethodA))
+	share.InternalRPC.RateLimitPerSecond = 1
+	share.InternalRPC.RateLimitBurst = 2
+	guard, err := New(share)
+	if err != nil {
+		t.Fatalf("New returned %v, want no error", err)
+	}
+	base := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	now := base
+	guard.now = func() time.Time { return now }
+
+	if err := guard.Allow("node-a"); err != nil {
+		t.Fatalf("first Allow = %v, want no error", err)
+	}
+	if err := guard.Allow("node-a"); err != nil {
+		t.Fatalf("second Allow = %v, want no error", err)
+	}
+	if err := guard.Allow("node-a"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("third Allow = %v, want ErrRateLimited", err)
+	}
+
+	// One second later exactly one call is refilled.
+	now = base.Add(time.Second)
+	if err := guard.Allow("node-a"); err != nil {
+		t.Fatalf("Allow after one second = %v, want no error", err)
+	}
+	if err := guard.Allow("node-a"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("second Allow after one second = %v, want ErrRateLimited", err)
+	}
+
+	// The refill is capped at the burst.
+	now = base.Add(time.Hour)
+	for i := 0; i < 2; i++ {
+		if err := guard.Allow("node-a"); err != nil {
+			t.Fatalf("Allow %d after an hour = %v, want no error", i, err)
+		}
+	}
+	if err := guard.Allow("node-a"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("Allow beyond the burst = %v, want ErrRateLimited", err)
+	}
+
+	if err := guard.Allow("node-b"); !errors.Is(err, ErrUnknownCredential) {
+		t.Fatalf("Allow(unknown credential) = %v, want ErrUnknownCredential", err)
+	}
+}
+
+func TestInvokeTimeout(t *testing.T) {
+	guard, err := New(testShare(testCredential("node-a", testSecretA, testMethodA)))
+	if err != nil {
+		t.Fatalf("New returned %v, want no error", err)
+	}
+	if got := guard.InvokeTimeout(); got != 5*time.Second {
+		t.Fatalf("InvokeTimeout = %v, want 5s", got)
+	}
+}
+
+// TestNewFromYAMLConfiguration pins the configuration keys an operator writes,
+// so a renamed yaml tag cannot silently drop a required condition.
+func TestNewFromYAMLConfiguration(t *testing.T) {
+	const document = `
+secret: share-secret-is-not-a-credential
+internalRpc:
+  enabled: true
+  self: node-a
+  credentials:
+    - id: node-a
+      secret: A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6
+      allowMethods:
+        - /openim.msggateway.msgGateway/GetUsersOnlineStatus
+  allowSourceCIDRs:
+    - 192.0.2.0/24
+  rateLimitPerSecond: 100
+  rateLimitBurst: 10
+  invokeTimeoutMs: 5000
+`
+	var share config.Share
+	if err := yaml.Unmarshal([]byte(document), &share); err != nil {
+		t.Fatalf("unmarshal returned %v", err)
+	}
+	guard, err := New(share)
+	if err != nil {
+		t.Fatalf("New returned %v, want no error", err)
+	}
+	if !guard.Enabled() {
+		t.Fatal("guard is not enabled for a complete configuration")
+	}
+	if err := guard.CheckSource("192.0.2.7:9000"); err != nil {
+		t.Fatalf("CheckSource = %v, want no error", err)
+	}
+	if err := guard.Allow("node-a"); err != nil {
+		t.Fatalf("Allow = %v, want no error", err)
+	}
+	if got := guard.InvokeTimeout(); got != 5*time.Second {
+		t.Fatalf("InvokeTimeout = %v, want 5s", got)
+	}
+
+	// A deployment that does not configure the entry keeps it disabled.
+	var disabled config.Share
+	if err := yaml.Unmarshal([]byte("secret: share-secret-is-not-a-credential\ninternalRpc:\n  enabled: false\n"), &disabled); err != nil {
+		t.Fatalf("unmarshal returned %v", err)
+	}
+	off, err := New(disabled)
+	if err != nil {
+		t.Fatalf("New returned %v, want no error", err)
+	}
+	if off.Enabled() {
+		t.Fatal("guard is enabled for a disabled entry")
 	}
 }
