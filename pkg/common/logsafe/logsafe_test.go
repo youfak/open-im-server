@@ -1,0 +1,353 @@
+package logsafe
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/openimsdk/protocol/msg"
+	"github.com/openimsdk/protocol/push"
+	"github.com/openimsdk/protocol/sdkws"
+)
+
+const (
+	sentinelContent  = "SENTINEL-CONTENT"
+	sentinelEx       = "SENTINEL-EX"
+	sentinelAttached = "SENTINEL-ATTACHED"
+	sentinelPush     = "SENTINEL-PUSH"
+	sentinelUser     = "SENTINEL-USER"
+	sentinelMarker   = "SENTINEL"
+)
+
+func sentinelMsg(clientMsgID string) *sdkws.MsgData {
+	return &sdkws.MsgData{
+		SendID:       "send-1",
+		RecvID:       "recv-1",
+		GroupID:      "group-1",
+		ClientMsgID:  clientMsgID,
+		ServerMsgID:  "server-1",
+		Seq:          7,
+		SessionType:  1,
+		ContentType:  101,
+		MsgFrom:      2,
+		Status:       1,
+		Content:      []byte(sentinelContent),
+		Ex:           sentinelEx,
+		AttachedInfo: sentinelAttached,
+		AtUserIDList: []string{sentinelUser, sentinelUser + "-2"},
+		OfflinePushInfo: &sdkws.OfflinePushInfo{
+			Title:      sentinelPush + "-TITLE",
+			Desc:       sentinelPush + "-DESC",
+			Ex:         sentinelPush + "-EX",
+			SignalInfo: sentinelPush + "-SIGNAL",
+		},
+	}
+}
+
+func fieldMap(t *testing.T, fields []any) map[string]any {
+	t.Helper()
+	if len(fields)%2 != 0 {
+		t.Fatalf("key/value pairs must be even, got %d fields", len(fields))
+	}
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatalf("marshal fields: %v", err)
+	}
+	if strings.Contains(string(raw), sentinelMarker) {
+		t.Fatalf("serialized fields leak a sentinel value: %s", string(raw))
+	}
+	var pairs []any
+	if err := json.Unmarshal(raw, &pairs); err != nil {
+		t.Fatalf("unmarshal fields: %v", err)
+	}
+	m := make(map[string]any, len(pairs)/2)
+	for i := 0; i+1 < len(pairs); i += 2 {
+		key, ok := pairs[i].(string)
+		if !ok {
+			t.Fatalf("log key at position %d is not a string: %v", i, pairs[i])
+		}
+		m[key] = pairs[i+1]
+	}
+	return m
+}
+
+func TestMsgDataFieldsDoesNotLeakSentinels(t *testing.T) {
+	m := sentinelMsg("client-1")
+
+	m2 := fieldMap(t, MsgDataFields(m))
+
+	for _, key := range []string{
+		"sendID", "recvID", "groupID", "clientMsgID", "serverMsgID", "seq",
+		"sessionType", "contentType", "msgFrom", "status", "contentBytes",
+		"exBytes", "attachedInfoBytes", "atUserCount", "hasOfflinePushInfo",
+	} {
+		if _, ok := m2[key]; !ok {
+			t.Errorf("missing metadata key %q", key)
+		}
+	}
+
+	if got, want := m2["clientMsgID"], "client-1"; got != want {
+		t.Errorf("clientMsgID = %v, want %v", got, want)
+	}
+	if got, want := m2["serverMsgID"], "server-1"; got != want {
+		t.Errorf("serverMsgID = %v, want %v", got, want)
+	}
+	if got, want := m2["contentBytes"], float64(len(sentinelContent)); got != want {
+		t.Errorf("contentBytes = %v, want %v", got, want)
+	}
+	if got, want := m2["exBytes"], float64(len(sentinelEx)); got != want {
+		t.Errorf("exBytes = %v, want %v", got, want)
+	}
+	if got, want := m2["attachedInfoBytes"], float64(len(sentinelAttached)); got != want {
+		t.Errorf("attachedInfoBytes = %v, want %v", got, want)
+	}
+	if got, want := m2["atUserCount"], float64(2); got != want {
+		t.Errorf("atUserCount = %v, want %v", got, want)
+	}
+	if got, want := m2["hasOfflinePushInfo"], true; got != want {
+		t.Errorf("hasOfflinePushInfo = %v, want %v", got, want)
+	}
+	if len(m2) != 15 {
+		t.Errorf("unexpected number of metadata keys: %d", len(m2))
+	}
+}
+
+func TestMsgDataFieldsNil(t *testing.T) {
+	fields := MsgDataFields(nil)
+	m := fieldMap(t, fields)
+	if len(m) != 15 {
+		t.Fatalf("nil message must still return the full metadata key set, got %d", len(m))
+	}
+	if got := m["contentBytes"]; got != float64(0) {
+		t.Errorf("contentBytes = %v, want 0", got)
+	}
+	if got := m["hasOfflinePushInfo"]; got != false {
+		t.Errorf("hasOfflinePushInfo = %v, want false", got)
+	}
+}
+
+func TestMsgDataListFieldsTruncatesClientMsgIDs(t *testing.T) {
+	msgs := make([]*sdkws.MsgData, 0, 60)
+	for i := 0; i < 60; i++ {
+		msgs = append(msgs, sentinelMsg(fmt.Sprintf("client-%02d", i)))
+	}
+
+	m := fieldMap(t, MsgDataListFields(msgs))
+
+	if got, want := m["msgCount"], float64(60); got != want {
+		t.Errorf("msgCount = %v, want %v", got, want)
+	}
+	ids, ok := m["clientMsgIDs"].([]any)
+	if !ok {
+		t.Fatalf("clientMsgIDs is not a list: %T", m["clientMsgIDs"])
+	}
+	if len(ids) != MaxLoggedClientMsgIDs {
+		t.Errorf("len(clientMsgIDs) = %d, want %d", len(ids), MaxLoggedClientMsgIDs)
+	}
+	if got, want := ids[0], "client-00"; got != want {
+		t.Errorf("clientMsgIDs[0] = %v, want %v", got, want)
+	}
+	if got, want := ids[len(ids)-1], "client-49"; got != want {
+		t.Errorf("clientMsgIDs[last] = %v, want %v", got, want)
+	}
+	if got, want := m["clientMsgIDsTruncated"], true; got != want {
+		t.Errorf("clientMsgIDsTruncated = %v, want %v", got, want)
+	}
+}
+
+func TestMsgDataListFieldsShortBatchIsNotTruncated(t *testing.T) {
+	msgs := []*sdkws.MsgData{nil, sentinelMsg("client-a"), sentinelMsg("client-b")}
+
+	m := fieldMap(t, MsgDataListFields(msgs))
+
+	if got, want := m["msgCount"], float64(3); got != want {
+		t.Errorf("msgCount = %v, want %v", got, want)
+	}
+	ids, ok := m["clientMsgIDs"].([]any)
+	if !ok {
+		t.Fatalf("clientMsgIDs is not a list: %T", m["clientMsgIDs"])
+	}
+	if len(ids) != 3 {
+		t.Errorf("len(clientMsgIDs) = %d, want 3", len(ids))
+	}
+	if got, want := m["clientMsgIDsTruncated"], false; got != want {
+		t.Errorf("clientMsgIDsTruncated = %v, want %v", got, want)
+	}
+}
+
+func TestMsgDataListFieldsEmpty(t *testing.T) {
+	m := fieldMap(t, MsgDataListFields(nil))
+	if got, want := m["msgCount"], float64(0); got != want {
+		t.Errorf("msgCount = %v, want %v", got, want)
+	}
+	if got, want := m["clientMsgIDsTruncated"], false; got != want {
+		t.Errorf("clientMsgIDsTruncated = %v, want %v", got, want)
+	}
+}
+
+func TestBytesLenFieldsReturnsLengthOnly(t *testing.T) {
+	fields := BytesLenFields("contentBytes", []byte(sentinelContent))
+
+	if len(fields) != 2 {
+		t.Fatalf("BytesLenFields returned %d fields, want 2", len(fields))
+	}
+	if fields[0] != "contentBytes" {
+		t.Errorf("key = %v, want contentBytes", fields[0])
+	}
+	if got, want := fields[1], len(sentinelContent); got != want {
+		t.Errorf("length = %v, want %v", got, want)
+	}
+	m := fieldMap(t, fields)
+	if got, want := m["contentBytes"], float64(len(sentinelContent)); got != want {
+		t.Errorf("contentBytes = %v, want %v", got, want)
+	}
+}
+
+func TestBytesLenFieldsNilPayload(t *testing.T) {
+	fields := BytesLenFields("msgBytes", nil)
+	if len(fields) != 2 || fields[1] != 0 {
+		t.Fatalf("nil payload must report length 0, got %v", fields)
+	}
+}
+
+func TestMsgDataToMongoByMQFieldsDoesNotLeakSentinels(t *testing.T) {
+	batch := &msg.MsgDataToMongoByMQ{
+		ConversationID: "si_send-1_recv-1",
+		MsgData:        []*sdkws.MsgData{sentinelMsg("client-1"), sentinelMsg("client-2")},
+	}
+
+	m := fieldMap(t, MsgDataToMongoByMQFields(batch))
+
+	if got, want := m["conversationID"], "si_send-1_recv-1"; got != want {
+		t.Errorf("conversationID = %v, want %v", got, want)
+	}
+	if got, want := m["msgCount"], float64(2); got != want {
+		t.Errorf("msgCount = %v, want %v", got, want)
+	}
+	if got := MsgDataToMongoByMQFields(nil); len(got) == 0 {
+		t.Error("nil batch must still return a safe field set")
+	}
+}
+
+func TestPushMsgReqFieldsDoesNotLeakSentinels(t *testing.T) {
+	req := &push.PushMsgReq{
+		ConversationID: "si_send-1_recv-1",
+		UserIDs:        []string{sentinelUser},
+		MsgData:        sentinelMsg("client-1"),
+	}
+
+	m := fieldMap(t, PushMsgReqFields(req))
+
+	if got, want := m["conversationID"], "si_send-1_recv-1"; got != want {
+		t.Errorf("conversationID = %v, want %v", got, want)
+	}
+	if got, want := m["userCount"], float64(1); got != want {
+		t.Errorf("userCount = %v, want %v", got, want)
+	}
+	if got, want := m["clientMsgID"], "client-1"; got != want {
+		t.Errorf("clientMsgID = %v, want %v", got, want)
+	}
+	if _, ok := m[sentinelMarker]; ok {
+		t.Error("push request fields must not carry sentinel keys")
+	}
+	if got := PushMsgReqFields(nil); len(got) == 0 {
+		t.Error("nil push request must still return a safe field set")
+	}
+}
+
+func TestProtoMessageFieldsDoesNotLeakSentinels(t *testing.T) {
+	tips := &sdkws.ModifyMsgTips{
+		ConversationID: "si_send-1_recv-1",
+		ClientMsgID:    "client-1",
+		NewContent:     sentinelContent,
+		Seq:            7,
+	}
+
+	m := fieldMap(t, ProtoMessageFields(tips))
+
+	if got, want := m["msgType"], "*sdkws.ModifyMsgTips"; got != want {
+		t.Errorf("msgType = %v, want %v", got, want)
+	}
+	if got, ok := m["msgBytes"].(float64); !ok || got <= 0 {
+		t.Errorf("msgBytes = %v, want a positive byte length", m["msgBytes"])
+	}
+
+	nilFields := fieldMap(t, ProtoMessageFields(nil))
+	if got := nilFields["msgBytes"]; got != float64(0) {
+		t.Errorf("nil message msgBytes = %v, want 0", got)
+	}
+}
+
+func TestJoinConcatenatesFieldGroups(t *testing.T) {
+	joined := Join([]any{"sendID", "send-1"}, MsgDataFields(sentinelMsg("client-1")))
+	if len(joined) != 2+2*15 {
+		t.Fatalf("len(Join) = %d, want %d", len(joined), 2+2*15)
+	}
+	m := fieldMap(t, joined)
+	if got, want := m["sendID"], "send-1"; got != want {
+		t.Errorf("sendID = %v, want %v", got, want)
+	}
+	if got, want := m["clientMsgID"], "client-1"; got != want {
+		t.Errorf("clientMsgID = %v, want %v", got, want)
+	}
+	if got := Join(); len(got) != 0 {
+		t.Errorf("Join() = %v, want empty", got)
+	}
+}
+
+func TestURLFieldsStripsQueryUserinfoAndFragment(t *testing.T) {
+	raw := "https://" + sentinelUser + ":" + sentinelEx + "@push.example.com" +
+		"/push/single/alias?token=" + sentinelPush + "#" + sentinelContent
+
+	m := fieldMap(t, URLFields("url", raw))
+
+	if got, want := m["url"], "https://push.example.com/push/single/alias"; got != want {
+		t.Errorf("url = %v, want %v", got, want)
+	}
+	if got, want := m["urlParsed"], true; got != want {
+		t.Errorf("urlParsed = %v, want %v", got, want)
+	}
+
+	// An unparsable URL must not be echoed back.
+	bad := fieldMap(t, URLFields("url", "http://[::1]:"+sentinelPush+"/x"))
+	if got, want := bad["url"], ""; got != want {
+		t.Errorf("unparsable url = %v, want empty", got)
+	}
+	if got, want := bad["urlParsed"], false; got != want {
+		t.Errorf("urlParsed = %v, want %v", got, want)
+	}
+}
+
+func TestValueBytesFieldsReturnsLengthOnly(t *testing.T) {
+	m := fieldMap(t, ValueBytesFields("inputBytes", map[string]string{"body": sentinelContent}))
+	if got, ok := m["inputBytes"].(float64); !ok || got <= 0 {
+		t.Errorf("inputBytes = %v, want a positive byte length", m["inputBytes"])
+	}
+	nilFields := fieldMap(t, ValueBytesFields("inputBytes", nil))
+	if got := nilFields["inputBytes"]; got != float64(0) {
+		t.Errorf("nil value inputBytes = %v, want 0", got)
+	}
+}
+
+func TestHTTPExchangeFieldsDoesNotLeakSentinels(t *testing.T) {
+	input := map[string]string{"title": sentinelPush, "body": sentinelContent}
+	output := map[string]string{"data": sentinelEx}
+
+	m := fieldMap(t, HTTPExchangeFields("https://push.example.com/auth?token="+sentinelPush, input, output, 3))
+
+	if got, want := m["url"], "https://push.example.com/auth"; got != want {
+		t.Errorf("url = %v, want %v", got, want)
+	}
+	if got, want := m["timeout"], float64(3); got != want {
+		t.Errorf("timeout = %v, want %v", got, want)
+	}
+	for _, key := range []string{"inputBytes", "outputBytes"} {
+		if got, ok := m[key].(float64); !ok || got <= 0 {
+			t.Errorf("%s = %v, want a positive byte length", key, m[key])
+		}
+	}
+	if _, ok := m["header"]; ok {
+		t.Error("headers must never be logged")
+	}
+}

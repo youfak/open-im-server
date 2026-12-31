@@ -1,0 +1,219 @@
+// Package logsafe builds structured-log key/value pairs that describe a
+// message, a raw payload or a push request without disclosing any of the
+// sensitive material those objects carry.
+//
+// A log line may name a message (IDs, counters, byte lengths) so that an
+// operator can correlate it with the message store, but it must never contain
+// the message body, the extension blobs, the attached info, the offline push
+// content, the at-user list, the end-to-end encrypted envelope or any push
+// request payload. Every helper in this package therefore returns metadata
+// only; none of them formats, serializes or prints the object itself.
+//
+// The package depends only on protocol types (sdkws, msg, push) and the
+// protobuf runtime; it must never import an internal package.
+package logsafe
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/url"
+
+	"github.com/openimsdk/protocol/msg"
+	"github.com/openimsdk/protocol/push"
+	"github.com/openimsdk/protocol/sdkws"
+	"google.golang.org/protobuf/proto"
+)
+
+// MaxLoggedClientMsgIDs bounds how many clientMsgID values MsgDataListFields
+// emits, so that a large batch cannot turn one log line into an unbounded
+// blob.
+const MaxLoggedClientMsgIDs = 50
+
+// MsgDataFields returns non-sensitive key/value pairs for m that can be spread
+// into log.Z*(ctx, msg, err, fields...).
+//
+// Only identifiers, type/status enumerations, byte lengths, the at-user count
+// and a boolean describing whether an offline push info is present are
+// returned. The content, the ex field, the attached info, the offline push
+// info, the at-user list and any protocol envelope are never returned, and m
+// is never formatted through its String() method.
+//
+// MsgDataFields(nil) returns a safe zero-valued field set.
+func MsgDataFields(m *sdkws.MsgData) []any {
+	if m == nil {
+		return []any{
+			"sendID", "",
+			"recvID", "",
+			"groupID", "",
+			"clientMsgID", "",
+			"serverMsgID", "",
+			"seq", int64(0),
+			"sessionType", int32(0),
+			"contentType", int32(0),
+			"msgFrom", int32(0),
+			"status", int32(0),
+			"contentBytes", 0,
+			"exBytes", 0,
+			"attachedInfoBytes", 0,
+			"atUserCount", 0,
+			"hasOfflinePushInfo", false,
+		}
+	}
+	return []any{
+		"sendID", m.SendID,
+		"recvID", m.RecvID,
+		"groupID", m.GroupID,
+		"clientMsgID", m.ClientMsgID,
+		"serverMsgID", m.ServerMsgID,
+		"seq", m.Seq,
+		"sessionType", m.SessionType,
+		"contentType", m.ContentType,
+		"msgFrom", m.MsgFrom,
+		"status", m.Status,
+		"contentBytes", len(m.Content),
+		"exBytes", len(m.Ex),
+		"attachedInfoBytes", len(m.AttachedInfo),
+		"atUserCount", len(m.AtUserIDList),
+		"hasOfflinePushInfo", m.OfflinePushInfo != nil,
+	}
+}
+
+// MsgDataListFields returns a non-sensitive summary of a message batch: the
+// message count plus at most MaxLoggedClientMsgIDs clientMsgIDs. When the batch
+// is longer than that, clientMsgIDsTruncated is true.
+//
+// No message content, extension, attached info or push content is returned;
+// only the clientMsgID identifiers of the first messages in the batch.
+func MsgDataListFields(msgs []*sdkws.MsgData) []any {
+	limit := len(msgs)
+	if limit > MaxLoggedClientMsgIDs {
+		limit = MaxLoggedClientMsgIDs
+	}
+	clientMsgIDs := make([]string, 0, limit)
+	for _, m := range msgs[:limit] {
+		if m == nil {
+			clientMsgIDs = append(clientMsgIDs, "")
+			continue
+		}
+		clientMsgIDs = append(clientMsgIDs, m.ClientMsgID)
+	}
+	return []any{
+		"msgCount", len(msgs),
+		"clientMsgIDs", clientMsgIDs,
+		"clientMsgIDsTruncated", len(msgs) > MaxLoggedClientMsgIDs,
+	}
+}
+
+// BytesLenFields returns the key/value pair name -> byte length of b. It is
+// meant to replace log arguments that printed a raw payload or a raw body as a
+// string.
+func BytesLenFields(name string, b []byte) []any {
+	if name == "" {
+		name = "bytes"
+	}
+	return []any{name, len(b)}
+}
+
+// MsgDataToMongoByMQFields returns non-sensitive key/value pairs for a
+// MsgDataToMongoByMQ batch: its conversationID plus the summary of its message
+// slice. The messages themselves are never returned.
+func MsgDataToMongoByMQFields(m *msg.MsgDataToMongoByMQ) []any {
+	if m == nil {
+		return append([]any{"conversationID", ""}, MsgDataListFields(nil)...)
+	}
+	return append([]any{"conversationID", m.ConversationID}, MsgDataListFields(m.MsgData)...)
+}
+
+// PushMsgReqFields returns non-sensitive key/value pairs for a push request:
+// the conversationID, the recipient count and the non-sensitive metadata of
+// the carried message. The user IDs, the message content and the offline push
+// content are never returned.
+func PushMsgReqFields(m *push.PushMsgReq) []any {
+	if m == nil {
+		return append([]any{"conversationID", "", "userCount", 0}, MsgDataFields(nil)...)
+	}
+	fields := []any{"conversationID", m.ConversationID, "userCount", len(m.UserIDs)}
+	return append(fields, MsgDataFields(m.MsgData)...)
+}
+
+// ProtoMessageFields returns a non-sensitive descriptor for an arbitrary
+// protobuf message: its Go type name and its serialized size. The message is
+// never serialized into the log line, so tips payloads that embed message
+// content cannot be disclosed through it.
+func ProtoMessageFields(m any) []any {
+	if m == nil {
+		return []any{"msgType", "", "msgBytes", 0}
+	}
+	var size int
+	if pm, ok := m.(proto.Message); ok {
+		size = proto.Size(pm)
+	}
+	return []any{"msgType", fmt.Sprintf("%T", m), "msgBytes", size}
+}
+
+// Join concatenates several key/value field lists into a single slice.
+//
+// A Go call accepts at most one spread argument and it must supply the whole
+// variadic parameter, so a log call that keeps non-sensitive literal fields
+// next to a helper result must join them first:
+//
+//	log.ZInfo(ctx, "msg", logsafe.Join([]any{"key", v}, logsafe.MsgDataFields(m))...)
+func Join(groups ...[]any) []any {
+	size := 0
+	for _, g := range groups {
+		size += len(g)
+	}
+	out := make([]any, 0, size)
+	for _, g := range groups {
+		out = append(out, g...)
+	}
+	return out
+}
+
+// URLFields returns the name -> URL pair with any userinfo, query string and
+// fragment removed, so a credential or token carried in the URL is never
+// logged. When the URL cannot be parsed only the parse failure is reported.
+func URLFields(name, rawURL string) []any {
+	if name == "" {
+		name = "url"
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return []any{name, "", name + "Parsed", false}
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return []any{name, u.String(), name + "Parsed", true}
+}
+
+// ValueBytesFields returns the name -> serialized byte length pair for an
+// arbitrary value without returning the value itself. A nil value has length
+// 0 and a value that cannot be sized reports -1.
+func ValueBytesFields(name string, v any) []any {
+	if name == "" {
+		name = "value"
+	}
+	if v == nil {
+		return []any{name, 0}
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return []any{name, -1}
+	}
+	return []any{name, len(b)}
+}
+
+// HTTPExchangeFields returns non-sensitive metadata for one outbound HTTP
+// exchange: the URL with query, fragment and userinfo removed, the byte
+// lengths of the serialized request and response bodies, and the timeout.
+// Request headers (which carry the push token) and the bodies themselves are
+// never returned.
+func HTTPExchangeFields(rawURL string, input, output any, timeout int) []any {
+	fields := URLFields("url", rawURL)
+	fields = append(fields, ValueBytesFields("inputBytes", input)...)
+	fields = append(fields, ValueBytesFields("outputBytes", output)...)
+	return append(fields, "timeout", timeout)
+}
