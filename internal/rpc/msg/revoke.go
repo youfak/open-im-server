@@ -162,7 +162,7 @@ func (m *msgServer) RevokeMsg(ctx context.Context, req *msg.RevokeMsgReq) (*msg.
 		Nickname: user.Nickname,
 		Time:     now,
 	}, revokeEffects{
-		write: func(ctx context.Context, revoke *model.RevokeModel) error {
+		write: func(ctx context.Context, revoke *model.RevokeModel) (bool, error) {
 			return m.MsgDatabase.RevokeMsg(ctx, req.ConversationID, req.Seq, revoke)
 		},
 		notify: func(ctx context.Context) {

@@ -49,8 +49,12 @@ const (
 
 // CommonMsgDatabase defines the interface for message database operations.
 type CommonMsgDatabase interface {
-	// RevokeMsg revokes a message in a conversation.
-	RevokeMsg(ctx context.Context, conversationID string, seq int64, revoke *model.RevokeModel) error
+	// RevokeMsg records the revocation of a message in a conversation and
+	// reports whether it wrote the record. The write is conditional: it happens
+	// only when the message is still stored and carries no revocation record
+	// yet, so a repeated or concurrent revocation writes once. A message that is
+	// not stored is refused and no document is ever created.
+	RevokeMsg(ctx context.Context, conversationID string, seq int64, revoke *model.RevokeModel) (bool, error)
 	// MarkSingleChatMsgsAsRead marks messages as read for a single chat by sequence numbers.
 	MarkSingleChatMsgsAsRead(ctx context.Context, userID string, conversationID string, seqs []int64) error
 	// GetMsgBySeqsRange retrieves messages from MongoDB by a range of sequence numbers.
@@ -134,113 +138,30 @@ func (db *commonMsgDatabase) MsgToMQ(ctx context.Context, key string, msg2mq *sd
 	return db.producer.SendMessage(ctx, key, data)
 }
 
-func (db *commonMsgDatabase) batchInsertBlock(ctx context.Context, conversationID string, fields []any, key int8, firstSeq int64) error {
-	if len(fields) == 0 {
-		return nil
+// RevokeMsg records the revocation of one message and reports whether it wrote
+// the record.
+//
+// The write is conditional and decided by the storage layer: it happens only
+// when the message is still stored and carries no revocation record yet, so a
+// repeated or concurrent revocation writes once and the first record stays
+// authoritative. A message that is not stored is refused and no document is
+// ever created here.
+//
+// The cached copy is invalidated whether or not the record was written, so a
+// stale cached copy can never keep the original content readable. A cache
+// failure after a successful write is reported together with the fact that
+// the record is stored.
+func (db *commonMsgDatabase) RevokeMsg(ctx context.Context, conversationID string, seq int64, revoke *model.RevokeModel) (bool, error) {
+	docID := db.msgTable.GetDocID(conversationID, seq)
+	index := db.msgTable.GetMsgIndex(seq)
+	applied, err := db.msgDocDatabase.SetRevokeIfAbsent(ctx, docID, index, revoke)
+	if err != nil {
+		return false, err
 	}
-	num := db.msgTable.GetSingleGocMsgNum()
-	// num = 100
-	for i, field := range fields { // Check the type of the field
-		var ok bool
-		switch key {
-		case updateKeyMsg:
-			var msg *model.MsgDataModel
-			msg, ok = field.(*model.MsgDataModel)
-			if msg != nil && msg.Seq != firstSeq+int64(i) {
-				return errs.ErrInternalServer.WrapMsg("seq is invalid")
-			}
-		case updateKeyRevoke:
-			_, ok = field.(*model.RevokeModel)
-		default:
-			return errs.ErrInternalServer.WrapMsg("key is invalid")
-		}
-		if !ok {
-			return errs.ErrInternalServer.WrapMsg("field type is invalid")
-		}
+	if err := db.msgCache.DelMessageBySeqs(ctx, conversationID, []int64{seq}); err != nil {
+		return applied, err
 	}
-	// Returns true if the document exists in the database, false if the document does not exist in the database
-	updateMsgModel := func(seq int64, i int) (bool, error) {
-		var (
-			res *mongo.UpdateResult
-			err error
-		)
-		docID := db.msgTable.GetDocID(conversationID, seq)
-		index := db.msgTable.GetMsgIndex(seq)
-		field := fields[i]
-		switch key {
-		case updateKeyMsg:
-			res, err = db.msgDocDatabase.UpdateMsg(ctx, docID, index, "msg", field)
-		case updateKeyRevoke:
-			res, err = db.msgDocDatabase.UpdateMsg(ctx, docID, index, "revoke", field)
-		}
-		if err != nil {
-			return false, err
-		}
-		return res.MatchedCount > 0, nil
-	}
-	tryUpdate := true
-	for i := 0; i < len(fields); i++ {
-		seq := firstSeq + int64(i) // Current sequence number
-		if tryUpdate {
-			matched, err := updateMsgModel(seq, i)
-			if err != nil {
-				return err
-			}
-			if matched {
-				continue // The current data has been updated, skip the current data
-			}
-		}
-		doc := model.MsgDocModel{
-			DocID: db.msgTable.GetDocID(conversationID, seq),
-			Msg:   make([]*model.MsgInfoModel, num),
-		}
-		var insert int // Inserted data number
-		for j := i; j < len(fields); j++ {
-			seq = firstSeq + int64(j)
-			if db.msgTable.GetDocID(conversationID, seq) != doc.DocID {
-				break
-			}
-			insert++
-			switch key {
-			case updateKeyMsg:
-				doc.Msg[db.msgTable.GetMsgIndex(seq)] = &model.MsgInfoModel{
-					Msg: fields[j].(*model.MsgDataModel),
-				}
-			case updateKeyRevoke:
-				doc.Msg[db.msgTable.GetMsgIndex(seq)] = &model.MsgInfoModel{
-					Revoke: fields[j].(*model.RevokeModel),
-				}
-			}
-		}
-		for i, msgInfo := range doc.Msg {
-			if msgInfo == nil {
-				msgInfo = &model.MsgInfoModel{}
-				doc.Msg[i] = msgInfo
-			}
-			if msgInfo.DelList == nil {
-				doc.Msg[i].DelList = []string{}
-			}
-		}
-		if err := db.msgDocDatabase.Create(ctx, &doc); err != nil {
-			if mongo.IsDuplicateKeyError(err) {
-				i--              // already inserted
-				tryUpdate = true // next block use update mode
-				continue
-			}
-			return err
-		}
-		tryUpdate = false // The current block is inserted successfully, and the next block is inserted preferentially
-		i += insert - 1   // Skip the inserted data
-	}
-
-	return nil
-}
-
-func (db *commonMsgDatabase) RevokeMsg(ctx context.Context, conversationID string, seq int64, revoke *model.RevokeModel) error {
-	if err := db.batchInsertBlock(ctx, conversationID, []any{revoke}, updateKeyRevoke, seq); err != nil {
-		return err
-	}
-	return db.msgCache.DelMessageBySeqs(ctx, conversationID, []int64{seq})
+	return applied, nil
 }
 
 func (db *commonMsgDatabase) MarkSingleChatMsgsAsRead(ctx context.Context, userID string, conversationID string, totalSeqs []int64) error {

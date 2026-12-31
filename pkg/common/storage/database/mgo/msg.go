@@ -2,6 +2,7 @@ package mgo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -54,6 +55,89 @@ func (m *MsgMgo) UpdateMsg(ctx context.Context, docID string, index int64, key s
 	filter := bson.M{"doc_id": docID}
 	update := bson.M{"$set": bson.M{field: value}}
 	return mongoutil.UpdateOneResult(ctx, m.coll, filter, update)
+}
+
+// revokeFieldPath is the storage path of the revocation record of the message
+// at index.
+func revokeFieldPath(index int64) string {
+	return fmt.Sprintf("msgs.%d.revoke", index)
+}
+
+// revokeIfAbsentFilter selects exactly the document of a message that is still
+// stored and that carries no revocation record yet.
+//
+// An unrevoked message stores an explicit empty record, because the model
+// field has no omitempty, and a physically deleted message loses the whole
+// element, so the condition matches null as well as a missing field. The
+// message itself must exist and must not be null, which is what keeps a
+// revocation from writing a record for a message that is gone.
+func revokeIfAbsentFilter(docID string, index int64) bson.M {
+	return bson.M{
+		"doc_id":                          docID,
+		fmt.Sprintf("msgs.%d.msg", index): bson.M{"$ne": nil},
+		revokeFieldPath(index):            nil,
+	}
+}
+
+// revokeIfAbsentUpdate writes the revocation record and nothing else: the
+// message itself stays exactly as it is.
+func revokeIfAbsentUpdate(index int64, revoke *model.RevokeModel) bson.M {
+	return bson.M{"$set": bson.M{revokeFieldPath(index): revoke}}
+}
+
+// SetRevokeIfAbsent writes the revocation record of one message only when that
+// message is still stored and carries no revocation record yet, and reports
+// whether it wrote.
+//
+// The statement is atomic, so repeated and concurrent revocations of one
+// message write exactly once and the first record stays authoritative: a
+// revocation that loses the race is reported as not written instead of
+// overwriting the stored record. A message that is not stored, or that was
+// physically deleted, is refused with database.ErrMessageNotStored; no
+// document is ever created here.
+func (m *MsgMgo) SetRevokeIfAbsent(ctx context.Context, docID string, index int64, revoke *model.RevokeModel) (bool, error) {
+	if revoke == nil {
+		return false, errs.ErrArgs.WrapMsg("revoke record is nil")
+	}
+	if index < 0 {
+		return false, database.ErrMessageNotStored.WrapMsg("msg index must not be negative", "index", index)
+	}
+	res, err := mongoutil.UpdateOneResult(ctx, m.coll, revokeIfAbsentFilter(docID, index), revokeIfAbsentUpdate(index, revoke))
+	if err != nil {
+		return false, err
+	}
+	if res.MatchedCount > 0 {
+		return true, nil
+	}
+	return m.classifyRevokeRefusal(ctx, docID, index)
+}
+
+// classifyRevokeRefusal tells why the conditional write matched nothing. A
+// message that already carries a revocation record is an idempotent no-op;
+// anything else is refused, because a revocation that changed nothing must
+// never be reported as a state change.
+func (m *MsgMgo) classifyRevokeRefusal(ctx context.Context, docID string, index int64) (bool, error) {
+	opt := options.FindOne().SetProjection(bson.M{"msgs": bson.M{"$slice": []int64{index, 1}}})
+	var doc model.MsgDocModel
+	if err := m.coll.FindOne(ctx, bson.M{"doc_id": docID}, opt).Decode(&doc); err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return false, database.ErrMessageNotStored.WrapMsg("message document is not stored", "docID", docID)
+		}
+		return false, errs.Wrap(err)
+	}
+	if len(doc.Msg) == 0 || doc.Msg[0] == nil {
+		return false, database.ErrMessageNotStored.WrapMsg("message is not stored", "docID", docID, "index", index)
+	}
+	info := doc.Msg[0]
+	if info.Revoke != nil {
+		// Another revocation wrote first: the stored record stays
+		// authoritative and nothing is written.
+		return false, nil
+	}
+	if info.Msg == nil {
+		return false, database.ErrMessageNotStored.WrapMsg("message was physically deleted", "docID", docID, "index", index)
+	}
+	return false, errs.ErrInternalServer.WrapMsg("revocation write did not apply although the message carries no revocation record", "docID", docID, "index", index)
 }
 
 func (m *MsgMgo) PushUnique(ctx context.Context, docID string, index int64, key string, value any) (*mongo.UpdateResult, error) {

@@ -110,7 +110,10 @@ func (db *msgTransferDatabase) BatchInsertBlock(ctx context.Context, conversatio
 				return errs.ErrInternalServer.WrapMsg("seq is invalid")
 			}
 		case updateKeyRevoke:
-			_, ok = field.(*model.RevokeModel)
+			// A revocation must never be written through this path: the
+			// unconditional write would overwrite a stored revocation record
+			// and would create a document for a message that is not stored.
+			return errs.ErrInternalServer.WrapMsg("revocation must use the conditional write path")
 		default:
 			return errs.ErrInternalServer.WrapMsg("key is invalid")
 		}
@@ -130,8 +133,6 @@ func (db *msgTransferDatabase) BatchInsertBlock(ctx context.Context, conversatio
 		switch key {
 		case updateKeyMsg:
 			res, err = db.msgDocDatabase.UpdateMsg(ctx, docID, index, "msg", field)
-		case updateKeyRevoke:
-			res, err = db.msgDocDatabase.UpdateMsg(ctx, docID, index, "revoke", field)
 		}
 		if err != nil {
 			return false, err
@@ -165,10 +166,6 @@ func (db *msgTransferDatabase) BatchInsertBlock(ctx context.Context, conversatio
 			case updateKeyMsg:
 				doc.Msg[db.msgTable.GetMsgIndex(seq)] = &model.MsgInfoModel{
 					Msg: fields[j].(*model.MsgDataModel),
-				}
-			case updateKeyRevoke:
-				doc.Msg[db.msgTable.GetMsgIndex(seq)] = &model.MsgInfoModel{
-					Revoke: fields[j].(*model.RevokeModel),
 				}
 			}
 		}

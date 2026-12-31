@@ -26,6 +26,17 @@ import (
 type Msg interface {
 	Create(ctx context.Context, model *model.MsgDocModel) error
 	UpdateMsg(ctx context.Context, docID string, index int64, key string, value any) (*mongo.UpdateResult, error)
+	// SetRevokeIfAbsent writes the revocation record of one message only when
+	// that message is still stored and carries no revocation record yet, and
+	// reports whether it wrote.
+	//
+	// A message that already carries a revocation record is left untouched and
+	// reported as not written, so repeated and concurrent revocations of one
+	// message write once and the first record stays authoritative. A message
+	// that is not stored, or that was physically deleted, is refused with
+	// ErrMessageNotStored: a revocation never creates a document and never
+	// revives a deleted message.
+	SetRevokeIfAbsent(ctx context.Context, docID string, index int64, revoke *model.RevokeModel) (bool, error)
 	PushUnique(ctx context.Context, docID string, index int64, key string, value any) (*mongo.UpdateResult, error)
 	FindOneByDocID(ctx context.Context, docID string) (*model.MsgDocModel, error)
 	GetMsgBySeqIndexIn1Doc(ctx context.Context, userID, docID string, seqs []int64) ([]*model.MsgInfoModel, error)

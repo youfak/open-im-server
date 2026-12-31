@@ -207,22 +207,25 @@ func TestLoadRevokeMessageRefusesWhenTheEvidenceCannotBeRead(t *testing.T) {
 	})
 }
 
-// recordingRevokeEffects records every side effect of a revocation.
+// recordingRevokeEffects records every side effect of a revocation. The
+// storage layer decides whether the revocation record was written, so the
+// recorder answers with that decision and with an optional failure.
 type recordingRevokeEffects struct {
 	writes   []*model.RevokeModel
 	notified int
 	webhooks int
+	applied  bool
 	err      error
 }
 
 func (r *recordingRevokeEffects) effects() revokeEffects {
 	return revokeEffects{
-		write: func(_ context.Context, revoke *model.RevokeModel) error {
+		write: func(_ context.Context, revoke *model.RevokeModel) (bool, error) {
 			if r.err != nil {
-				return r.err
+				return r.applied, r.err
 			}
 			r.writes = append(r.writes, revoke)
-			return nil
+			return r.applied, nil
 		},
 		notify:  func(context.Context) { r.notified++ },
 		webhook: func(context.Context) { r.webhooks++ },
@@ -231,7 +234,7 @@ func (r *recordingRevokeEffects) effects() revokeEffects {
 
 func TestPerformRevokeWritesAndNotifiesOnce(t *testing.T) {
 	ctx := context.Background()
-	recorder := &recordingRevokeEffects{}
+	recorder := &recordingRevokeEffects{applied: true}
 	applied, err := performRevoke(ctx, revokeInfo(9), &model.RevokeModel{UserID: "u1", Time: 1}, recorder.effects())
 	if err != nil {
 		t.Fatalf("a first revocation must apply: %v", err)
@@ -311,5 +314,42 @@ func TestPerformRevokeRefusesMissingEffects(t *testing.T) {
 	ctx := context.Background()
 	if _, err := performRevoke(ctx, revokeInfo(9), &model.RevokeModel{UserID: "u1"}, revokeEffects{}); err == nil {
 		t.Fatal("a revocation without its side effects must be refused")
+	}
+}
+
+// The storage layer refuses to write a second record when a concurrent
+// revocation won the race. Nothing changed, so nobody is notified.
+func TestPerformRevokeDoesNotNotifyWhenTheStorageAlreadyRevokedTheMessage(t *testing.T) {
+	ctx := context.Background()
+	recorder := &recordingRevokeEffects{applied: false}
+	applied, err := performRevoke(ctx, revokeInfo(9), &model.RevokeModel{UserID: "u2", Time: 2}, recorder.effects())
+	if err != nil {
+		t.Fatalf("a repeated revocation must succeed: %v", err)
+	}
+	if applied {
+		t.Fatal("a revocation the storage layer refused to write must not report a state change")
+	}
+	if len(recorder.writes) != 1 {
+		t.Fatalf("the storage layer must be asked once, got %d", len(recorder.writes))
+	}
+	if recorder.notified != 0 || recorder.webhooks != 0 {
+		t.Fatalf("a repeated revocation must not notify, got notify=%d webhook=%d", recorder.notified, recorder.webhooks)
+	}
+}
+
+// The record is stored when a follow-up step fails. The state changed, so the
+// notification is sent, and the failure is still reported.
+func TestPerformRevokeNotifiesWhenTheRecordWasWrittenDespiteAFollowUpFailure(t *testing.T) {
+	ctx := context.Background()
+	recorder := &recordingRevokeEffects{applied: true, err: errors.New("cache is unavailable")}
+	applied, err := performRevoke(ctx, revokeInfo(9), &model.RevokeModel{UserID: "u1", Time: 1}, recorder.effects())
+	if err == nil {
+		t.Fatal("a follow-up failure must be reported")
+	}
+	if !applied {
+		t.Fatal("a stored revocation record must be reported as written")
+	}
+	if recorder.notified != 1 || recorder.webhooks != 1 {
+		t.Fatalf("a stored revocation must notify, got notify=%d webhook=%d", recorder.notified, recorder.webhooks)
 	}
 }

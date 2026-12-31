@@ -93,8 +93,12 @@ func (m *msgServer) revokeHidden(ctx context.Context, conversationID, userID str
 }
 
 // revokeEffects are the side effects of a revocation that changes state.
+//
+// write reports whether the storage layer stored the revocation record: the
+// storage layer, not the caller, decides whether a repeated or concurrent
+// revocation changes anything.
 type revokeEffects struct {
-	write   func(ctx context.Context, revoke *model.RevokeModel) error
+	write   func(ctx context.Context, revoke *model.RevokeModel) (bool, error)
 	notify  func(ctx context.Context)
 	webhook func(ctx context.Context)
 }
@@ -107,7 +111,13 @@ type revokeEffects struct {
 // second notification is sent. That is what makes a repeated revocation
 // idempotent, whoever repeats it, and it is why the caller must decide
 // authorization before it gets here: an unauthorized caller must never
-// learn that a message was already revoked. A failed write notifies nobody.
+// learn that a message was already revoked.
+//
+// The read above cannot decide a concurrent revocation on its own, so the
+// storage layer decides: a write that stored nothing notifies nobody, whether
+// it refused because a concurrent revocation won the race or because it
+// failed. A write that stored the record notifies even when a follow-up step
+// failed, and that failure is still reported, because the state did change.
 func performRevoke(ctx context.Context, info *model.MsgInfoModel, revoke *model.RevokeModel, effects revokeEffects) (bool, error) {
 	if info == nil || info.Msg == nil || revoke == nil {
 		return false, errs.ErrInternalServer.WrapMsg("revocation state is unavailable")
@@ -118,10 +128,12 @@ func performRevoke(ctx context.Context, info *model.MsgInfoModel, revoke *model.
 	if info.Revoke != nil {
 		return false, nil
 	}
-	if err := effects.write(ctx, revoke); err != nil {
+	applied, err := effects.write(ctx, revoke)
+	if !applied {
+		// Nothing was stored, so nothing changed and nobody is notified.
 		return false, err
 	}
 	effects.notify(ctx)
 	effects.webhook(ctx)
-	return true, nil
+	return true, err
 }
