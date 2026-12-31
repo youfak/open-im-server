@@ -18,7 +18,10 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,11 +31,27 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-const watermarkITDatabase = "openim_watermark_it"
+const watermarkITDatabaseBase = "openim_watermark_it"
+
+// watermarkITDatabaseSequence keeps two test databases apart even when two
+// calls land in the same nanosecond.
+var watermarkITDatabaseSequence int64
+
+// watermarkITDatabase returns a database name owned by exactly one test
+// invocation. Every test drops the database it is given, and another process
+// (or another test) may run the same suite at the same time, so a fixed name
+// lets one run delete the database another run is asserting on mid-test. The
+// base name stays recognisable; the suffix makes each run independent.
+func watermarkITDatabase() string {
+	return watermarkITDatabaseBase + "_" +
+		strconv.FormatInt(time.Now().UnixNano(), 10) + "_" +
+		strconv.FormatInt(atomic.AddInt64(&watermarkITDatabaseSequence, 1), 10)
+}
 
 // watermarkMongoForTest connects to a real MongoDB. The test is skipped unless
-// OPENIM_STORAGE_MONGO_URI is set, so the unit suite stays offline. The
-// database is dropped before and after the test, so it must be isolated.
+// OPENIM_STORAGE_MONGO_URI is set, so the unit suite stays offline. Each test
+// owns a uniquely named database and drops only that database when the test
+// ends, so a concurrent run of the suite cannot drop data this test relies on.
 func watermarkMongoForTest(t *testing.T) *mongo.Database {
 	t.Helper()
 	uri := os.Getenv("OPENIM_STORAGE_MONGO_URI")
@@ -48,15 +67,61 @@ func watermarkMongoForTest(t *testing.T) *mongo.Database {
 	if err := client.Ping(ctx, nil); err != nil {
 		t.Fatalf("ping: %v", err)
 	}
-	db := client.Database(watermarkITDatabase)
-	if err := db.Drop(ctx); err != nil {
-		t.Fatalf("drop: %v", err)
-	}
+	name := watermarkITDatabase()
+	db := client.Database(name)
 	t.Cleanup(func() {
-		_ = db.Drop(context.Background())
+		dropCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := db.Drop(dropCtx); err != nil {
+			t.Logf("dropping the test database %q failed: %v", name, err)
+		}
 		_ = client.Disconnect(context.Background())
 	})
 	return db
+}
+
+// TestWatermarkITDatabaseNameUnique guards the isolation contract: two test
+// invocations must never share one database name, because each test drops the
+// database it owns and a shared name would delete a concurrent run's data.
+func TestWatermarkITDatabaseNameUnique(t *testing.T) {
+	first := watermarkITDatabase()
+	second := watermarkITDatabase()
+	prefix := watermarkITDatabaseBase + "_"
+	for _, name := range []string{first, second} {
+		if !strings.HasPrefix(name, prefix) || len(name) == len(prefix) {
+			t.Fatalf("test database name %q must carry the %q prefix plus a unique suffix", name, prefix)
+		}
+	}
+	if first == second {
+		t.Fatalf("two test invocations shared the fixed database name %q; concurrent runs would drop each other's data", first)
+	}
+	if first == watermarkITDatabaseBase || second == watermarkITDatabaseBase {
+		t.Fatalf("test database must never be the shared legacy name %q", watermarkITDatabaseBase)
+	}
+}
+
+// TestWatermarkITDatabaseIsolation reproduces the cross-process interference:
+// another process running this suite drops the legacy shared database name. A
+// test that keeps using that fixed name loses its own data here; a test that
+// owns a unique name is unaffected.
+func TestWatermarkITDatabaseIsolation(t *testing.T) {
+	ctx := context.Background()
+	db := watermarkMongoForTest(t)
+	store := newITSeqConversation(t, db)
+
+	if _, err := store.Malloc(ctx, "c1", 10); err != nil {
+		t.Fatalf("malloc: %v", err)
+	}
+	if err := db.Client().Database(watermarkITDatabaseBase).Drop(ctx); err != nil {
+		t.Fatalf("drop shared legacy database: %v", err)
+	}
+	maxSeq, err := store.GetMaxSeq(ctx, "c1")
+	if err != nil {
+		t.Fatalf("get max_seq after foreign drop: %v", err)
+	}
+	if maxSeq != 10 {
+		t.Fatalf("dropping the legacy shared database %q destroyed this test's data: max_seq = %d, want 10", watermarkITDatabaseBase, maxSeq)
+	}
 }
 
 func newITSeqConversation(t *testing.T, db *mongo.Database) database.SeqConversation {

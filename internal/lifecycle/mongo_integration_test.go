@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,12 +28,31 @@ import (
 	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
-// mongoStoreForTest connects to a real MongoDB. The test is skipped unless
+const lifecycleITDatabaseBase = "openim_lifecycle_it"
+
+// lifecycleITDatabaseSequence keeps two test databases apart even when two
+// calls land in the same nanosecond.
+var lifecycleITDatabaseSequence int64
+
+// lifecycleITDatabase returns a database name owned by exactly one test
+// invocation. Every test drops the database it is given, and another process
+// (or another test) may run the same suite at the same time, so a fixed name
+// lets one run delete the database another run is asserting on mid-test. The
+// base name stays recognisable; the suffix makes each run independent.
+func lifecycleITDatabase() string {
+	return lifecycleITDatabaseBase + "_" +
+		strconv.FormatInt(time.Now().UnixNano(), 10) + "_" +
+		strconv.FormatInt(atomic.AddInt64(&lifecycleITDatabaseSequence, 1), 10)
+}
+
+// lifecycleMongoDatabaseForTest connects to a real MongoDB and returns a
+// database owned by this test invocation only. The test is skipped unless
 // OPENIM_LIFECYCLE_MONGO_URI is set, so the unit suite stays offline.
 //
-// The database is dropped before and after the test, so it must be an
-// isolated database on an isolated server.
-func mongoStoreForTest(t *testing.T) *MongoStore {
+// Each test owns a uniquely named database and drops only that database when
+// the test ends, so a concurrent run of the suite cannot drop data this test
+// relies on.
+func lifecycleMongoDatabaseForTest(t *testing.T) *mongo.Database {
 	t.Helper()
 	uri := os.Getenv("OPENIM_LIFECYCLE_MONGO_URI")
 	if uri == "" {
@@ -46,14 +67,22 @@ func mongoStoreForTest(t *testing.T) *MongoStore {
 	if err := client.Ping(ctx, nil); err != nil {
 		t.Fatalf("ping: %v", err)
 	}
-	db := client.Database("openim_lifecycle_it")
-	if err := db.Drop(ctx); err != nil {
-		t.Fatalf("drop: %v", err)
-	}
+	name := lifecycleITDatabase()
+	db := client.Database(name)
 	t.Cleanup(func() {
-		_ = db.Drop(context.Background())
+		dropCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := db.Drop(dropCtx); err != nil {
+			t.Logf("dropping the test database %q failed: %v", name, err)
+		}
 		_ = client.Disconnect(context.Background())
 	})
+	return db
+}
+
+func mongoStoreForTest(t *testing.T) *MongoStore {
+	t.Helper()
+	db := lifecycleMongoDatabaseForTest(t)
 	store, err := NewMongoStore(db)
 	if err != nil {
 		t.Fatalf("new store: %v", err)
