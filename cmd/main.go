@@ -23,6 +23,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/openimsdk/open-im-server/v3/internal/api"
+	"github.com/openimsdk/open-im-server/v3/internal/internalrpc"
 	"github.com/openimsdk/open-im-server/v3/internal/msggateway"
 	"github.com/openimsdk/open-im-server/v3/internal/msgtransfer"
 	"github.com/openimsdk/open-im-server/v3/internal/push"
@@ -449,6 +450,12 @@ type serverConfig struct {
 }
 
 func startRedisServerRegister(ctx context.Context, cfg *serverConfig, client discovery.SvcDiscoveryRegistry, service grpc.ServiceRegistrar) error {
+	// Build the guard first: an enabled but unusable configuration must stop the
+	// process instead of starting an entry that cannot be authorized.
+	guard, err := internalrpc.New(cfg.Share)
+	if err != nil {
+		return err
+	}
 	apiPort, err := datautil.GetElemByIndex(cfg.API.Api.Ports, int(cfg.Index))
 	if err != nil {
 		return err
@@ -469,20 +476,31 @@ func startRedisServerRegister(ctx context.Context, cfg *serverConfig, client dis
 	gateway := redis.NewStandaloneGatewayRedis(rdb, validTime)
 	selfAddr := net.JoinHostPort(registerIP, strconv.Itoa(apiPort))
 	inprocess.SetLocalTarget(selfAddr)
-	inprocess.SetBroadcastAddress(cfg.Share.Secret, func(ctx context.Context) ([]string, error) {
-		address, err := gateway.GetGatewayAddrs(ctx)
+	if guard.Enabled() {
+		secret, err := guard.OutgoingSecret()
 		if err != nil {
-			return nil, err
+			return err
 		}
-		notSelf := make([]string, 0, len(address))
-		for _, addr := range address {
-			if addr != selfAddr {
-				notSelf = append(notSelf, addr)
+		inprocess.SetBroadcastAddress(secret, func(ctx context.Context) ([]string, error) {
+			address, err := gateway.GetGatewayAddrs(ctx)
+			if err != nil {
+				return nil, err
 			}
-		}
-		return notSelf, nil
-	})
+			notSelf := make([]string, 0, len(address))
+			for _, addr := range address {
+				if addr != selfAddr {
+					notSelf = append(notSelf, addr)
+				}
+			}
+			return notSelf, nil
+		})
+	} else {
+		log.ZWarn(ctx, "cross-instance rpc entry is disabled: this instance neither calls nor accepts calls from other instances and does not advertise itself as a gateway target", nil)
+	}
 	register := func() {
+		if !guard.Enabled() {
+			return
+		}
 		ctx, cancel := context.WithTimeout(ctx, validTime/2)
 		defer cancel()
 		if err := gateway.RegisterGateway(ctx, selfAddr); err != nil {
@@ -492,6 +510,9 @@ func startRedisServerRegister(ctx context.Context, cfg *serverConfig, client dis
 	timer := time.NewTicker(validTime / 2)
 	defer func() {
 		timer.Stop()
+		if !guard.Enabled() {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()
 		if err := gateway.UnregisterGateway(ctx, selfAddr); err != nil {

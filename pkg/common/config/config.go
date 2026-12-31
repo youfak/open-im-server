@@ -718,6 +718,35 @@ type Share struct {
 	} `yaml:"imAdminUser"`
 	MultiLogin     MultiLogin     `yaml:"multiLogin"`
 	RPCMaxBodySize MaxRequestBody `yaml:"rpcMaxBodySize"`
+	InternalRPC    InternalRPC    `yaml:"internalRpc"`
+}
+
+// InternalRPC configures the standalone cross-instance RPC entry
+// (POST /internal/api_invoke_rpc). The entry is reachable without a token, so
+// it stays disabled until an operator provisions credentials: with Enabled
+// false the route is not registered and no cross-instance call leaves this
+// instance.
+type InternalRPC struct {
+	// Enabled turns the entry on. It is false by default on purpose.
+	Enabled bool `yaml:"enabled"`
+	// Self names the credential this instance presents to its peers.
+	Self string `yaml:"self"`
+	// Credentials is the set of caller credentials this instance accepts.
+	Credentials []InternalRPCCredential `yaml:"credentials"`
+}
+
+// InternalRPCCredential is one caller identity of the cross-instance entry.
+type InternalRPCCredential struct {
+	ID     string `yaml:"id"`
+	Secret string `yaml:"secret"`
+	// AllowMethods is an explicit allowlist of full method names such as
+	// /openim.msggateway.msgGateway/GetUsersOnlineStatus. Wildcards are refused.
+	AllowMethods []string `yaml:"allowMethods"`
+	// AllowAssertOpUserID allows the caller to assert the operating user.
+	AllowAssertOpUserID bool `yaml:"allowAssertOpUserID"`
+	// AllowAssertAdmin allows the caller to assert administrator authority.
+	// It is false by default: the entry must not grant administrator rights.
+	AllowAssertAdmin bool `yaml:"allowAssertAdmin"`
 }
 
 type MaxRequestBody struct {

@@ -14,6 +14,7 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/openimsdk/open-im-server/v3/internal/api/jssdk"
+	"github.com/openimsdk/open-im-server/v3/internal/internalrpc"
 	"github.com/openimsdk/open-im-server/v3/pkg/authverify"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/prommetrics"
@@ -352,14 +353,30 @@ func newGinRouter(ctx context.Context, client discovery.SvcDiscoveryRegistry, cf
 	}
 
 	if config.Standalone() {
-		a := internalApi{secret: cfg.Share.Secret, client: client}
-		r.POST(inprocess.BroadcastPath, a.RpcInvoke)
+		guard, err := internalrpc.New(cfg.Share)
+		if err != nil {
+			return nil, err
+		}
+		registerInternalRPCEntry(ctx, r, guard, client)
 	}
 	return r, nil
 }
 
+// registerInternalRPCEntry registers the standalone cross-instance RPC entry
+// only when the guard is enabled. A disabled entry is not registered at all,
+// so it cannot be reached even by a caller that knows the path, and no
+// cross-instance call leaves this instance.
+func registerInternalRPCEntry(ctx context.Context, r *gin.Engine, guard *internalrpc.Guard, client discovery.SvcDiscoveryRegistry) {
+	if !guard.Enabled() {
+		log.ZWarn(ctx, "cross-instance rpc entry is disabled: gateway online status, online push, kick and multi-terminal login check reach this instance only", nil)
+		return
+	}
+	a := internalApi{guard: guard, client: client}
+	r.POST(inprocess.BroadcastPath, a.RpcInvoke)
+}
+
 type internalApi struct {
-	secret string
+	guard  *internalrpc.Guard
 	client discovery.SvcDiscoveryRegistry
 }
 
@@ -375,10 +392,33 @@ func (x *internalApi) RpcInvoke(c *gin.Context) {
 		apiresp.GinError(c, servererrs.ErrArgs)
 		return
 	}
-	if req.Secret != x.secret {
-		apiresp.GinError(c, servererrs.ErrNoPermission.WrapMsg("secret not match"))
+	// The route is only registered when the guard is enabled; a disabled guard
+	// still refuses, so no future caller can reach the handler unchecked.
+	if x.guard == nil || !x.guard.Enabled() {
+		auditInternalRPC(c, "", *req, internalrpc.ErrDisabled)
+		apiresp.GinError(c, servererrs.ErrNoPermission.WrapMsg("internal rpc refused"))
 		return
 	}
+	cred, err := x.guard.Authenticate(req.Secret, req.Method)
+	if err != nil {
+		auditInternalRPC(c, "", *req, err)
+		apiresp.GinError(c, servererrs.ErrNoPermission.WrapMsg("internal rpc refused"))
+		return
+	}
+	// An assertion the credential may not make is refused, not silently dropped:
+	// dropping it would run the method as an anonymous or non-administrator
+	// caller and hide the misconfiguration.
+	if req.OpUserID != "" && !cred.AllowAssertOpUserID {
+		auditInternalRPC(c, cred.ID, *req, internalrpc.ErrAssertionNotAllowed)
+		apiresp.GinError(c, servererrs.ErrNoPermission.WrapMsg("internal rpc refused"))
+		return
+	}
+	if req.Admin && !cred.AllowAssertAdmin {
+		auditInternalRPC(c, cred.ID, *req, internalrpc.ErrAssertionNotAllowed)
+		apiresp.GinError(c, servererrs.ErrNoPermission.WrapMsg("internal rpc refused"))
+		return
+	}
+	auditInternalRPC(c, cred.ID, *req, nil)
 	ctx := context.Context(c)
 	if req.OpUserID != "" {
 		ctx = mcontext.SetOpUserID(ctx, req.OpUserID)
@@ -397,6 +437,27 @@ func (x *internalApi) RpcInvoke(c *gin.Context) {
 		return
 	}
 	apiresp.GinSuccess(c, resp)
+}
+
+// auditInternalRPC records one cross-instance call decision. It logs the
+// credential, the method, the asserted identity and the decision, and never
+// the presented secret or the request body. The record is a structured log
+// line only: this entry has no persistent audit store yet.
+func auditInternalRPC(c *gin.Context, credentialID string, req inprocess.InvokeRequest, cause error) {
+	fields := []any{
+		"entry", inprocess.BroadcastPath,
+		"credential", credentialID,
+		"service", req.Service,
+		"method", req.Method,
+		"assertedOpUserID", req.OpUserID,
+		"assertedAdmin", req.Admin,
+		"remoteAddr", c.Request.RemoteAddr,
+	}
+	if cause != nil {
+		log.ZWarn(c, "internal rpc entry refused", cause, fields...)
+		return
+	}
+	log.ZInfo(c, "internal rpc entry allowed", fields...)
 }
 
 // objectRoutePath is the media route whose URLs are embedded in messages and fetched without a token.

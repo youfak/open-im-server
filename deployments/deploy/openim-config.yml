@@ -382,6 +382,25 @@ data:
       policy: 1
       maxNumOneEnd: 30
 
+    # internalRpc: the standalone cross-instance RPC entry (POST /internal/api_invoke_rpc).
+    # The entry is reachable without a token, so it stays disabled by default: with
+    # enabled=false the route is not registered, this instance does not call other
+    # instances and does not advertise itself as a gateway target.
+    # Enabling it requires per-caller credentials with an explicit method allowlist:
+    #   - a secret must be at least 32 characters, must not be share.secret and must
+    #     not repeat between credentials;
+    #   - allowMethods lists full method names such as
+    #     /openim.msggateway.msgGateway/GetUsersOnlineStatus (wildcards are refused);
+    #   - watermark, delete, revoke, configuration and token methods can never be
+    #     allowlisted here;
+    #   - allowAssertOpUserID and allowAssertAdmin stay false unless a listed method
+    #     needs the asserted identity, and an assertion that is not allowed is refused.
+    # The entry shares the public API port, so restrict it at the network layer too.
+    internalRpc:
+      enabled: false
+      self: ""
+      credentials: []
+
   kafka.yml: |
     # Username for authentication
     username: ''
