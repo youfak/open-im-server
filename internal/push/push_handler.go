@@ -7,6 +7,7 @@ import (
 
 	"github.com/openimsdk/open-im-server/v3/internal/push/offlinepush"
 	"github.com/openimsdk/open-im-server/v3/internal/push/offlinepush/options"
+	"github.com/openimsdk/open-im-server/v3/pkg/common/logsafe"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/prommetrics"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/storage/controller"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/webhook"
@@ -88,7 +89,7 @@ func NewConsumerHandler(ctx context.Context, config *Config, database controller
 func (c *ConsumerHandler) HandleMs2PsChat(ctx context.Context, msg []byte) {
 	msgFromMQ := pbpush.PushMsgReq{}
 	if err := proto.Unmarshal(msg, &msgFromMQ); err != nil {
-		log.ZError(ctx, "push Unmarshal msg err", err, "msg", string(msg))
+		log.ZError(ctx, "push Unmarshal msg err", err, logsafe.BytesLenFields("msgBytes", msg)...)
 		return
 	}
 
@@ -97,7 +98,7 @@ func (c *ConsumerHandler) HandleMs2PsChat(ctx context.Context, msg []byte) {
 
 	if nowSec-sec > 10 {
 		prommetrics.MsgLoneTimePushCounter.Inc()
-		log.ZWarn(ctx, "it’s been a while since the message was sent", nil, "msg", msgFromMQ.String(), "sec", sec, "nowSec", nowSec, "nowSec-sec", nowSec-sec)
+		log.ZWarn(ctx, "it’s been a while since the message was sent", nil, logsafe.Join([]any{"sec", sec, "nowSec", nowSec, "nowSec-sec", nowSec - sec}, logsafe.PushMsgReqFields(&msgFromMQ))...)
 	}
 	var err error
 
@@ -115,7 +116,7 @@ func (c *ConsumerHandler) HandleMs2PsChat(ctx context.Context, msg []byte) {
 		err = c.Push2User(ctx, pushUserIDList, msgFromMQ.MsgData)
 	}
 	if err != nil {
-		log.ZWarn(ctx, "push failed", err, "msg", msgFromMQ.String())
+		log.ZWarn(ctx, "push failed", err, logsafe.PushMsgReqFields(&msgFromMQ)...)
 	}
 }
 
@@ -125,10 +126,10 @@ func (c *ConsumerHandler) WaitCache() {
 
 // Push2User Suitable for two types of conversations, one is SingleChatType and the other is NotificationChatType.
 func (c *ConsumerHandler) Push2User(ctx context.Context, userIDs []string, msg *sdkws.MsgData) (err error) {
-	log.ZInfo(ctx, "Get msg from msg_transfer And push msg", "userIDs", userIDs, "msg", msg.String())
+	log.ZInfo(ctx, "Get msg from msg_transfer And push msg", logsafe.Join([]any{"userIDs", userIDs}, logsafe.MsgDataFields(msg))...)
 	defer func(duration time.Time) {
 		t := time.Since(duration)
-		log.ZInfo(ctx, "Get msg from msg_transfer And push msg end", "msg", msg.String(), "time cost", t)
+		log.ZInfo(ctx, "Get msg from msg_transfer And push msg end", logsafe.Join([]any{"time cost", t}, logsafe.MsgDataFields(msg))...)
 	}(time.Now())
 	if err := c.webhookBeforeOnlinePush(ctx, &c.config.WebhooksConfig.BeforeOnlinePush, userIDs, msg); err != nil {
 		return err
@@ -139,7 +140,7 @@ func (c *ConsumerHandler) Push2User(ctx context.Context, userIDs []string, msg *
 		return err
 	}
 
-	log.ZDebug(ctx, "single and notification push result", "result", wsResults, "msg", msg, "push_to_userID", userIDs)
+	log.ZDebug(ctx, "single and notification push result", logsafe.Join([]any{"result", wsResults, "push_to_userID", userIDs}, logsafe.MsgDataFields(msg))...)
 	log.ZInfo(ctx, "single and notification push end")
 
 	if !c.shouldPushOffline(ctx, msg) {
@@ -170,8 +171,8 @@ func (c *ConsumerHandler) Push2User(ctx context.Context, userIDs []string, msg *
 	}
 	err = c.offlinePushMsg(ctx, msg, needOfflinePushUserID)
 	if err != nil {
-		log.ZDebug(ctx, "offlinePushMsg failed", err, "needOfflinePushUserID", needOfflinePushUserID, "msg", msg)
-		log.ZWarn(ctx, "offlinePushMsg failed", err, "needOfflinePushUserID length", len(needOfflinePushUserID), "msg", msg)
+		log.ZDebug(ctx, "offlinePushMsg failed", logsafe.Join([]any{"err", err, "needOfflinePushUserID", needOfflinePushUserID}, logsafe.MsgDataFields(msg))...)
+		log.ZWarn(ctx, "offlinePushMsg failed", err, logsafe.Join([]any{"needOfflinePushUserID length", len(needOfflinePushUserID)}, logsafe.MsgDataFields(msg))...)
 		return nil
 	}
 
@@ -219,10 +220,10 @@ func (c *ConsumerHandler) GetConnsAndOnlinePush(ctx context.Context, msg *sdkws.
 }
 
 func (c *ConsumerHandler) Push2Group(ctx context.Context, groupID string, msg *sdkws.MsgData) (err error) {
-	log.ZInfo(ctx, "Get group msg from msg_transfer and push msg", "msg", msg.String(), "groupID", groupID)
+	log.ZInfo(ctx, "Get group msg from msg_transfer and push msg", logsafe.Join([]any{"groupID", groupID}, logsafe.MsgDataFields(msg))...)
 	defer func(duration time.Time) {
 		t := time.Since(duration)
-		log.ZInfo(ctx, "Get group msg from msg_transfer and push msg end", "msg", msg.String(), "groupID", groupID, "time cost", t)
+		log.ZInfo(ctx, "Get group msg from msg_transfer and push msg end", logsafe.Join([]any{"groupID", groupID, "time cost", t}, logsafe.MsgDataFields(msg))...)
 	}(time.Now())
 	var pushToUserIDs []string
 	if err = c.webhookBeforeGroupOnlinePush(ctx, &c.config.WebhooksConfig.BeforeGroupOnlinePush, groupID, msg,
@@ -240,7 +241,7 @@ func (c *ConsumerHandler) Push2Group(ctx context.Context, groupID string, msg *s
 		return err
 	}
 
-	log.ZDebug(ctx, "group push result", "result", wsResults, "msg", msg)
+	log.ZDebug(ctx, "group push result", logsafe.Join([]any{"result", wsResults}, logsafe.MsgDataFields(msg))...)
 	log.ZInfo(ctx, "online group push end")
 
 	if !c.shouldPushOffline(ctx, msg) {
@@ -266,7 +267,7 @@ func (c *ConsumerHandler) asyncOfflinePush(ctx context.Context, needOfflinePushU
 	var offlinePushUserIDs []string
 	err := c.webhookBeforeOfflinePush(ctx, &c.config.WebhooksConfig.BeforeOfflinePush, needOfflinePushUserIDs, msg, &offlinePushUserIDs)
 	if err != nil {
-		log.ZWarn(ctx, "webhookBeforeOfflinePush failed", err, "msg", msg)
+		log.ZWarn(ctx, "webhookBeforeOfflinePush failed", err, logsafe.MsgDataFields(msg)...)
 		return
 	}
 
@@ -274,10 +275,8 @@ func (c *ConsumerHandler) asyncOfflinePush(ctx context.Context, needOfflinePushU
 		needOfflinePushUserIDs = offlinePushUserIDs
 	}
 	if err := c.pushDatabase.MsgToOfflinePushMQ(ctx, conversationutil.GenConversationUniqueKeyForSingle(msg.SendID, msg.RecvID), needOfflinePushUserIDs, msg); err != nil {
-		log.ZDebug(ctx, "Msg To OfflinePush MQ error", err, "needOfflinePushUserIDs",
-			needOfflinePushUserIDs, "msg", msg)
-		log.ZWarn(ctx, "Msg To OfflinePush MQ error", err, "needOfflinePushUserIDs length",
-			len(needOfflinePushUserIDs), "msg", msg)
+		log.ZDebug(ctx, "Msg To OfflinePush MQ error", logsafe.Join([]any{"err", err, "needOfflinePushUserIDs", needOfflinePushUserIDs}, logsafe.MsgDataFields(msg))...)
+		log.ZWarn(ctx, "Msg To OfflinePush MQ error", err, logsafe.Join([]any{"needOfflinePushUserIDs length", len(needOfflinePushUserIDs)}, logsafe.MsgDataFields(msg))...)
 		prommetrics.GroupChatMsgProcessFailedCounter.Inc()
 		return
 	}
@@ -334,7 +333,7 @@ func (c *ConsumerHandler) groupMessagesHandler(ctx context.Context, groupID stri
 func (c *ConsumerHandler) offlinePushMsg(ctx context.Context, msg *sdkws.MsgData, offlinePushUserIDs []string) error {
 	title, content, opts, err := c.getOfflinePushInfos(msg)
 	if err != nil {
-		log.ZError(ctx, "getOfflinePushInfos failed", err, "msg", msg)
+		log.ZError(ctx, "getOfflinePushInfos failed", err, logsafe.MsgDataFields(msg)...)
 		return err
 	}
 	err = c.offlinePusher.Push(ctx, offlinePushUserIDs, title, content, opts)

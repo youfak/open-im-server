@@ -17,6 +17,7 @@ package controller
 import (
 	"context"
 
+	"github.com/openimsdk/open-im-server/v3/pkg/common/logsafe"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/storage/cache"
 	"github.com/openimsdk/protocol/push"
 	"github.com/openimsdk/protocol/sdkws"
@@ -52,7 +53,7 @@ func (p *pushDataBase) MsgToOfflinePushMQ(ctx context.Context, key string, userI
 		return err
 	}
 	if err := p.producerToOfflinePush.SendMessage(ctx, key, data); err != nil {
-		log.ZError(ctx, "message is push to offlinePush topic", err, "key", key, "userIDs", userIDs, "msg", msg2mq.String())
+		log.ZError(ctx, "message is push to offlinePush topic", err, logsafe.Join([]any{"key", key, "userIDs", userIDs}, logsafe.MsgDataFields(msg2mq))...)
 	}
 	return err
 }

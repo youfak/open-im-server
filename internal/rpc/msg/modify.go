@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/openimsdk/open-im-server/v3/pkg/common/logsafe"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/servererrs"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/storage/model"
 	"github.com/openimsdk/open-im-server/v3/pkg/msgprocessor"
@@ -108,7 +109,7 @@ func (m *msgServer) ModifyMessage(ctx context.Context, req *msgpb.ModifyMessageR
 	var attachedInfo map[string]json.RawMessage
 	if msg.AttachedInfo != "" && msg.AttachedInfo != "null" && msg.AttachedInfo != "{}" {
 		if err = json.Unmarshal([]byte(msg.AttachedInfo), &attachedInfo); err != nil {
-			log.ZWarn(ctx, "json.Unmarshal", err, "attachedInfo", msg.AttachedInfo)
+			log.ZWarn(ctx, "json.Unmarshal", err, logsafe.BytesLenFields("attachedInfoBytes", []byte(msg.AttachedInfo))...)
 		}
 	}
 	if attachedInfo == nil {

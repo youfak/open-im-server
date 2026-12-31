@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/openimsdk/open-im-server/v3/pkg/apistruct"
+	"github.com/openimsdk/open-im-server/v3/pkg/common/logsafe"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/storage/cache"
 	"github.com/openimsdk/open-im-server/v3/pkg/msgprocessor"
 	"github.com/openimsdk/protocol/constant"
@@ -117,15 +118,15 @@ func (m *msgServer) modifyStreamMessage(ctx context.Context, conversationID stri
 	}
 
 	if err := modifyMessage(); err != nil {
-		log.ZError(ctx, "sync modifyStreamMessage", err, "conversationID", conversationID, "content", string(content))
+		log.ZError(ctx, "sync modifyStreamMessage", err, logsafe.Join([]any{"conversationID", conversationID}, logsafe.BytesLenFields("contentBytes", content))...)
 		ctx = context.WithoutCancel(ctx)
 		go func() {
 			for i := 1; i <= 10; i++ {
 				if err := modifyMessage(); err == nil {
-					log.ZDebug(ctx, "async modifyStreamMessage success", "conversationID", conversationID, "content", string(content), "count", i)
+					log.ZDebug(ctx, "async modifyStreamMessage success", logsafe.Join([]any{"conversationID", conversationID, "count", i}, logsafe.BytesLenFields("contentBytes", content))...)
 					return
 				} else {
-					log.ZError(ctx, "modifyStreamMessage", err, "conversationID", conversationID, "content", string(content), "count", i)
+					log.ZError(ctx, "modifyStreamMessage", err, logsafe.Join([]any{"conversationID", conversationID, "count", i}, logsafe.BytesLenFields("contentBytes", content))...)
 					time.Sleep(time.Second * time.Duration(i))
 				}
 			}
@@ -180,7 +181,7 @@ func (m *msgServer) GetStreamMsg(ctx context.Context, req *msg.GetStreamMsgReq) 
 	var elem apistruct.StreamMsgElem
 	if len(msgData.Content) > 0 {
 		if err := json.Unmarshal(msgData.Content, &elem); err != nil {
-			log.ZError(ctx, "stream msg unmarshal", err, "content", string(msgData.Content), "conversationID", req.ConversationID, "seq", req.Seq)
+			log.ZError(ctx, "stream msg unmarshal", err, logsafe.Join([]any{"conversationID", req.ConversationID, "seq", req.Seq}, logsafe.MsgDataFields(msgData))...)
 		}
 	}
 	resp := &msg.GetStreamMsgResp{

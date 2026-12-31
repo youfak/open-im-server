@@ -25,6 +25,7 @@ import (
 
 	"github.com/openimsdk/open-im-server/v3/internal/push/offlinepush/options"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
+	"github.com/openimsdk/open-im-server/v3/pkg/common/logsafe"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/storage/cache"
 	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/log"
@@ -98,11 +99,11 @@ func (g *Client) Push(ctx context.Context, userIDs []string, title, content stri
 							end = len(userIDs)
 						}
 						if err = g.batchPush(ctx, token, userIDs[i:end], pushReq); err != nil {
-							log.ZError(ctx, "batchPush failed", err, "index", index, "token", token, "req", pushReq)
+							log.ZError(ctx, "batchPush failed", err, "index", index, "tokenPresent", token != "", "pushMessagePresent", pushReq.PushMessage != nil, "audiencePresent", pushReq.Audience != nil, "taskIDPresent", pushReq.TaskID != nil)
 						}
 					}
 					if err = g.batchPush(ctx, token, userIDs, pushReq); err != nil {
-						log.ZError(ctx, "batchPush failed", err, "index", index, "token", token, "req", pushReq)
+						log.ZError(ctx, "batchPush failed", err, "index", index, "tokenPresent", token != "", "pushMessagePresent", pushReq.PushMessage != nil, "audiencePresent", pushReq.Audience != nil, "taskIDPresent", pushReq.TaskID != nil)
 					}
 				}(i, v.Item)
 			}
@@ -189,7 +190,7 @@ func (g *Client) postReturn(
 	if err != nil {
 		return err
 	}
-	log.ZDebug(ctx, "postReturn", "url", url, "header", header, "input", input, "timeout", timeout, "output", output)
+	log.ZDebug(ctx, "postReturn", logsafe.HTTPExchangeFields(url, input, output, timeout)...)
 	return output.parseError()
 }
 
