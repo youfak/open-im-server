@@ -659,6 +659,11 @@ func (db *commonMsgDatabase) SearchMessage(ctx context.Context, req *pbmsg.Searc
 	}
 	totalMsgs := make([]*pbmsg.SearchedMsgData, 0, len(msgs))
 	for _, msg := range msgs {
+		if err := db.applyQuoteFilter(ctx, "", quoteConversationID(msg), msg); err != nil {
+			// Fail closed: a quote whose embedded message cannot be checked
+			// must never be returned with the original content.
+			return 0, nil, err
+		}
 		searched, err := searchedMsgData(msg)
 		if err != nil {
 			// Fail closed: a revoked message whose notification cannot be built
@@ -689,6 +694,11 @@ func (db *commonMsgDatabase) FindOneByDocIDs(ctx context.Context, conversationID
 		}
 
 		index := db.msgTable.GetMsgIndex(seq)
+		if err := db.applyQuoteFilter(ctx, "", conversationID, msgInfoAt(msgs, index)); err != nil {
+			// Fail closed: a summary that embeds an unreadable quote must not
+			// be returned with the original content.
+			return nil, err
+		}
 		msgData, err := msgDataFromDoc(msgs, index)
 		if err != nil {
 			// Fail closed: a revoked summary must never be returned with its
