@@ -15,10 +15,12 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"sort"
 
 	"github.com/openimsdk/open-im-server/v3/pkg/callbackstruct"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
@@ -79,7 +81,7 @@ func (c *Client) AsyncPostWithQuery(ctx context.Context, command string, req cal
 func (c *Client) post(ctx context.Context, command string, input interface{}, output callbackstruct.CallbackResp, timeout int) error {
 	ctx = mcontext.WithMustInfoCtx([]string{mcontext.GetOperationID(ctx), mcontext.GetOpUserID(ctx), mcontext.GetOpUserPlatform(ctx), mcontext.GetConnID(ctx)})
 	fullURL := c.url + "/" + command
-	log.ZInfo(ctx, "webhook", "url", fullURL, "input", input, "config", timeout)
+	log.ZInfo(ctx, "webhook", webhookLogFields(fullURL, command, input, timeout, nil)...)
 	operationID, _ := ctx.Value(constant.OperationID).(string)
 	b, err := c.client.Post(ctx, fullURL, map[string]string{constant.OperationID: operationID}, input, timeout)
 	if err != nil {
@@ -91,8 +93,58 @@ func (c *Client) post(ctx context.Context, command string, input interface{}, ou
 	if err := output.Parse(); err != nil {
 		return err
 	}
-	log.ZInfo(ctx, "webhook success", "url", fullURL, "input", input, "response", string(b))
+	log.ZInfo(ctx, "webhook success", webhookLogFields(fullURL, command, input, timeout, b)...)
 	return nil
+}
+
+// webhookLogFields builds the non-sensitive metadata logged for a webhook
+// call. Request and response bodies are intentionally excluded: the request
+// carries message content and protected callback fields, and the response may
+// echo rejected values or message content. Only the callback command, body
+// byte lengths and the top-level response JSON key names (never values) are
+// recorded.
+func webhookLogFields(fullURL, command string, input any, timeout int, responseBody []byte) []any {
+	fields := []any{
+		"url", fullURL,
+		"command", command,
+		"requestBytes", webhookRequestBodyLen(input),
+		"config", timeout,
+	}
+	if responseBody != nil {
+		fields = append(fields,
+			"responseBytes", len(responseBody),
+			"responseKeys", webhookResponseTopLevelKeys(responseBody),
+		)
+	}
+	return fields
+}
+
+// webhookRequestBodyLen mirrors the JSON encoding performed by the HTTP
+// client so the logged length matches the bytes sent on the wire.
+func webhookRequestBodyLen(input any) int {
+	if input == nil {
+		return 0
+	}
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(input); err != nil {
+		return -1
+	}
+	return buf.Len()
+}
+
+// webhookResponseTopLevelKeys returns the sorted top-level object keys of a
+// JSON response without exposing any values.
+func webhookResponseTopLevelKeys(body []byte) []string {
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return []string{}
+	}
+	keys := make([]string, 0, len(payload))
+	for key := range payload {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func (c *Client) postWithQuery(ctx context.Context, command string, input interface{}, output callbackstruct.CallbackResp, timeout int, queryParams map[string]string) error {
