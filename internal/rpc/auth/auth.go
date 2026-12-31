@@ -266,13 +266,15 @@ func (s *authServer) ParseToken(ctx context.Context, req *pbauth.ParseTokenReq) 
 	resp.ExpireTimeSeconds = claims.ExpiresAt.Unix()
 
 	// A token that was issued to a device stays subject to that device: a
-	// revoked device must fail even while its token is unexpired.
+	// device that may no longer act must fail even while its token is
+	// unexpired. That is every state other than TRUSTED, ACTIVE and INACTIVE:
+	// PENDING and SUSPENDED are not terminal, but they may not hold a session.
 	if s.deviceStore != nil {
 		deviceID, derr := s.deviceStore.DeviceForToken(ctx, claims.UserID, int32(claims.PlatformID), claims.ID)
 		switch {
 		case derr == nil:
 			device, gerr := s.deviceStore.GetDevice(ctx, claims.UserID, deviceID)
-			if gerr != nil || device.TrustState.IsTerminal() {
+			if gerr != nil || !device.TrustState.CanAct() {
 				return nil, errs.ErrNoPermission.WrapMsg("the device of this token is no longer allowed")
 			}
 			resp.DeviceID = deviceID
