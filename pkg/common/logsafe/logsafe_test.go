@@ -73,6 +73,27 @@ func fieldMap(t *testing.T, fields []any) map[string]any {
 	return m
 }
 
+func assertFieldKeys(t *testing.T, m map[string]any, wantKeys ...string) {
+	t.Helper()
+	want := make(map[string]struct{}, len(wantKeys))
+	for _, key := range wantKeys {
+		want[key] = struct{}{}
+	}
+	for key := range m {
+		if _, ok := want[key]; !ok {
+			t.Errorf("unexpected log key %q", key)
+		}
+	}
+	for key := range want {
+		if _, ok := m[key]; !ok {
+			t.Errorf("missing log key %q", key)
+		}
+	}
+	if len(m) != len(want) {
+		t.Errorf("log key count = %d, want %d", len(m), len(want))
+	}
+}
+
 func TestMsgDataFieldsDoesNotLeakSentinels(t *testing.T) {
 	m := sentinelMsg("client-1")
 
@@ -135,6 +156,7 @@ func TestMsgDataListFieldsTruncatesClientMsgIDs(t *testing.T) {
 	}
 
 	m := fieldMap(t, MsgDataListFields(msgs))
+	assertFieldKeys(t, m, "msgCount", "clientMsgIDs", "clientMsgIDsTruncated")
 
 	if got, want := m["msgCount"], float64(60); got != want {
 		t.Errorf("msgCount = %v, want %v", got, want)
@@ -179,6 +201,7 @@ func TestMsgDataListFieldsShortBatchIsNotTruncated(t *testing.T) {
 
 func TestMsgDataListFieldsEmpty(t *testing.T) {
 	m := fieldMap(t, MsgDataListFields(nil))
+	assertFieldKeys(t, m, "msgCount", "clientMsgIDs", "clientMsgIDsTruncated")
 	if got, want := m["msgCount"], float64(0); got != want {
 		t.Errorf("msgCount = %v, want %v", got, want)
 	}
@@ -219,6 +242,7 @@ func TestMsgDataToMongoByMQFieldsDoesNotLeakSentinels(t *testing.T) {
 	}
 
 	m := fieldMap(t, MsgDataToMongoByMQFields(batch))
+	assertFieldKeys(t, m, "conversationID", "msgCount", "clientMsgIDs", "clientMsgIDsTruncated")
 
 	if got, want := m["conversationID"], "si_send-1_recv-1"; got != want {
 		t.Errorf("conversationID = %v, want %v", got, want)
@@ -226,9 +250,11 @@ func TestMsgDataToMongoByMQFieldsDoesNotLeakSentinels(t *testing.T) {
 	if got, want := m["msgCount"], float64(2); got != want {
 		t.Errorf("msgCount = %v, want %v", got, want)
 	}
-	if got := MsgDataToMongoByMQFields(nil); len(got) == 0 {
+	nilFields := MsgDataToMongoByMQFields(nil)
+	if len(nilFields) == 0 {
 		t.Error("nil batch must still return a safe field set")
 	}
+	assertFieldKeys(t, fieldMap(t, nilFields), "conversationID", "msgCount", "clientMsgIDs", "clientMsgIDsTruncated")
 }
 
 func TestPushMsgReqFieldsDoesNotLeakSentinels(t *testing.T) {
@@ -239,6 +265,12 @@ func TestPushMsgReqFieldsDoesNotLeakSentinels(t *testing.T) {
 	}
 
 	m := fieldMap(t, PushMsgReqFields(req))
+	assertFieldKeys(t, m,
+		"conversationID", "userCount",
+		"sendID", "recvID", "groupID", "clientMsgID", "serverMsgID", "seq",
+		"sessionType", "contentType", "msgFrom", "status",
+		"contentBytes", "exBytes", "attachedInfoBytes", "atUserCount", "hasOfflinePushInfo",
+	)
 
 	if got, want := m["conversationID"], "si_send-1_recv-1"; got != want {
 		t.Errorf("conversationID = %v, want %v", got, want)
@@ -266,6 +298,7 @@ func TestProtoMessageFieldsDoesNotLeakSentinels(t *testing.T) {
 	}
 
 	m := fieldMap(t, ProtoMessageFields(tips))
+	assertFieldKeys(t, m, "msgType", "msgBytes")
 
 	if got, want := m["msgType"], "*sdkws.ModifyMsgTips"; got != want {
 		t.Errorf("msgType = %v, want %v", got, want)
@@ -275,6 +308,7 @@ func TestProtoMessageFieldsDoesNotLeakSentinels(t *testing.T) {
 	}
 
 	nilFields := fieldMap(t, ProtoMessageFields(nil))
+	assertFieldKeys(t, nilFields, "msgType", "msgBytes")
 	if got := nilFields["msgBytes"]; got != float64(0) {
 		t.Errorf("nil message msgBytes = %v, want 0", got)
 	}
@@ -302,6 +336,7 @@ func TestURLFieldsStripsQueryUserinfoAndFragment(t *testing.T) {
 		"/push/single/alias?token=" + sentinelPush + "#" + sentinelContent
 
 	m := fieldMap(t, URLFields("url", raw))
+	assertFieldKeys(t, m, "url", "urlParsed")
 
 	if got, want := m["url"], "https://push.example.com/push/single/alias"; got != want {
 		t.Errorf("url = %v, want %v", got, want)
@@ -312,6 +347,7 @@ func TestURLFieldsStripsQueryUserinfoAndFragment(t *testing.T) {
 
 	// An unparsable URL must not be echoed back.
 	bad := fieldMap(t, URLFields("url", "http://[::1]:"+sentinelPush+"/x"))
+	assertFieldKeys(t, bad, "url", "urlParsed")
 	if got, want := bad["url"], ""; got != want {
 		t.Errorf("unparsable url = %v, want empty", got)
 	}
@@ -336,6 +372,7 @@ func TestHTTPExchangeFieldsDoesNotLeakSentinels(t *testing.T) {
 	output := map[string]string{"data": sentinelEx}
 
 	m := fieldMap(t, HTTPExchangeFields("https://push.example.com/auth?token="+sentinelPush, input, output, 3))
+	assertFieldKeys(t, m, "url", "urlParsed", "inputBytes", "outputBytes", "timeout")
 
 	if got, want := m["url"], "https://push.example.com/auth"; got != want {
 		t.Errorf("url = %v, want %v", got, want)
@@ -355,6 +392,7 @@ func TestHTTPExchangeFieldsDoesNotLeakSentinels(t *testing.T) {
 
 func TestSecretFieldsReturnsPresenceOnly(t *testing.T) {
 	m := fieldMap(t, SecretFields("token", sentinelPush))
+	assertFieldKeys(t, m, "tokenPresent")
 	if len(m) != 1 {
 		t.Fatalf("SecretFields returned %d keys, want 1", len(m))
 	}
@@ -368,6 +406,7 @@ func TestSecretFieldsReturnsPresenceOnly(t *testing.T) {
 	}
 
 	unnamed := fieldMap(t, SecretFields("", sentinelUser))
+	assertFieldKeys(t, unnamed, "secretPresent")
 	if got, want := unnamed["secretPresent"], true; got != want {
 		t.Errorf("unnamed secretPresent = %v, want %v", got, want)
 	}
@@ -384,6 +423,10 @@ func TestPushMessagesFieldsDoesNotLeakSentinels(t *testing.T) {
 	}
 
 	m := fieldMap(t, PushMessagesFields(pushMessages))
+	assertFieldKeys(t, m,
+		"conversationCount", "conversationIDs", "conversationIDsTruncated",
+		"msgCount", "clientMsgIDs", "clientMsgIDsTruncated",
+	)
 
 	if got, want := m["conversationCount"], float64(2); got != want {
 		t.Errorf("conversationCount = %v, want %v", got, want)
@@ -413,6 +456,10 @@ func TestPushMessagesFieldsDoesNotLeakSentinels(t *testing.T) {
 	}
 
 	nilFields := fieldMap(t, PushMessagesFields(nil))
+	assertFieldKeys(t, nilFields,
+		"conversationCount", "conversationIDs", "conversationIDsTruncated",
+		"msgCount", "clientMsgIDs", "clientMsgIDsTruncated",
+	)
 	if got := nilFields["msgCount"]; got != float64(0) {
 		t.Errorf("nil msgCount = %v, want 0", got)
 	}
@@ -456,6 +503,7 @@ func TestGroupApplicationResponseReqFieldsDoesNotLeakSentinels(t *testing.T) {
 	}
 
 	m := fieldMap(t, GroupApplicationResponseReqFields(req))
+	assertFieldKeys(t, m, "reqType", "groupID", "fromUserID", "handleResult", "handledMsgBytes")
 
 	if got, want := m["reqType"], "*group.GroupApplicationResponseReq"; got != want {
 		t.Errorf("reqType = %v, want %v", got, want)
@@ -474,6 +522,7 @@ func TestGroupApplicationResponseReqFieldsDoesNotLeakSentinels(t *testing.T) {
 	}
 
 	nilFields := fieldMap(t, GroupApplicationResponseReqFields(nil))
+	assertFieldKeys(t, nilFields, "reqType", "groupID", "fromUserID", "handleResult", "handledMsgBytes")
 	if got := nilFields["handledMsgBytes"]; got != float64(0) {
 		t.Errorf("nil handledMsgBytes = %v, want 0", got)
 	}
