@@ -480,7 +480,7 @@ func main() {
 	}
 
 	st.AdminToken = token
-	fmt.Println("Admin Token:", st.AdminToken)
+	fmt.Println("Admin Token present:", st.AdminToken != "", "bytes:", len(st.AdminToken))
 	fmt.Println("ApiAddress:", ApiAddress)
 	for i := 0; i < MaxUser; i++ {
 		userID := fmt.Sprintf("v2_StressTest_User_%d", i)
