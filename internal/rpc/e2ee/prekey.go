@@ -138,6 +138,8 @@ func (s *deviceServer) uploadLimiter(nowMs int64) *keyPackageLimiter {
 	if limit <= 0 {
 		limit = defaultKeyPackageUploadsPerMin
 	}
+	s.limiterMu.Lock()
+	defer s.limiterMu.Unlock()
 	if s.uploadLimit == nil {
 		s.uploadLimit = newKeyPackageLimiter(limit, nowMs)
 	}
@@ -149,6 +151,8 @@ func (s *deviceServer) fetchLimiter(nowMs int64) *keyPackageLimiter {
 	if limit <= 0 {
 		limit = defaultKeyPackageFetchesPerMin
 	}
+	s.limiterMu.Lock()
+	defer s.limiterMu.Unlock()
 	if s.fetchLimit == nil {
 		s.fetchLimit = newKeyPackageLimiter(limit, nowMs)
 	}

@@ -20,6 +20,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/openimsdk/open-im-server/v3/internal/e2eesig"
@@ -91,6 +92,10 @@ type deviceServer struct {
 	// limiter; that gap is recorded rather than assumed away.
 	uploadLimit *keyPackageLimiter
 	fetchLimit  *keyPackageLimiter
+	// limiterMu guards the lazy creation of the two limiters above. Without it
+	// two concurrent first calls can each create a limiter and one of them is
+	// lost, which both races on the field and multiplies the effective limit.
+	limiterMu sync.Mutex
 }
 
 func (s *deviceServer) nowMs() int64 {
