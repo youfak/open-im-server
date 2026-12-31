@@ -43,6 +43,10 @@ const (
 	// ActionGCExecute is the restricted background executor applying an already
 	// generated deletion task. It cannot define a deletion range itself.
 	ActionGCExecute
+	// ActionAdminRevoke is an IM administrator revoking a message sent by
+	// another account. It has its own policy and requires the explicit
+	// im.message.revoke permission; it never reuses the user revocation rules.
+	ActionAdminRevoke
 )
 
 // Request is the single input to the unified deletion authorization entry.
@@ -85,6 +89,15 @@ type Request struct {
 	GCTask GCTask
 	// OperationID is the idempotency key of the operation.
 	OperationID string
+	// AdminGrant is the explicit permission evidence of an administrative
+	// operation. It must come from a server-side GrantVerifier, never from a
+	// request payload, and an administrative policy refuses a request whose
+	// grant matches neither the actor nor the required permission.
+	AdminGrant Grant
+	// AuditTraceID correlates an administrative operation with its audit
+	// record, its logs and its storage writes. An administrative revocation
+	// must carry one.
+	AuditTraceID string
 	// Reason is the deletion reason recorded in the audit record and in the
 	// tombstone. It does decide authorization for two actions: an
 	// administrator physical delete without a known reason is refused, and a
@@ -125,6 +138,8 @@ func Authorize(req Request) AuthzDecision {
 		return authorizeAutoExpire(req)
 	case ActionGCExecute:
 		return authorizeGCExecute(req)
+	case ActionAdminRevoke:
+		return authorizeAdminRevoke(req)
 	default:
 		return deny(AuthzUnknownAction, 0)
 	}
@@ -165,17 +180,21 @@ func authorizeRevoke(req Request) AuthzDecision {
 				return deny(AuthzNotSender, t.Seq)
 			}
 		}
-		return allow()
+		d := allow()
+		d.RevokeKind = RevokeKindSelf
+		return d
 	case ConversationGroup:
 		switch req.GroupRole {
 		case GroupRoleOwner, GroupRoleAdmin, GroupRoleMember:
 		default:
 			return deny(AuthzUnknownRole, 0)
 		}
+		foreign := false
 		for _, t := range req.Targets {
 			if t.SendID == caller {
 				continue
 			}
+			foreign = true
 			switch req.GroupRole {
 			case GroupRoleOwner:
 				// The owner may revoke any member's message.
@@ -193,7 +212,13 @@ func authorizeRevoke(req Request) AuthzDecision {
 				return deny(AuthzNotGroupManager, t.Seq)
 			}
 		}
-		return allow()
+		d := allow()
+		if foreign {
+			d.RevokeKind = RevokeKindGroupManager
+		} else {
+			d.RevokeKind = RevokeKindSelf
+		}
+		return d
 	default:
 		return deny(AuthzUnknownConversation, 0)
 	}
@@ -522,4 +547,59 @@ func authorizeGCExecute(req Request) AuthzDecision {
 		return deny(AuthzGCTaskInvalid, 0)
 	}
 	return allow()
+}
+
+// authorizeAdminRevoke decides an administrative revocation.
+//
+// It is a separate policy on purpose: an administrator is never disguised as
+// a user actor and never reuses the user revocation rules. The account must
+// hold the explicit im.message.revoke permission, the grant must name this
+// very account, and the request must carry everything an audit record needs:
+// the operation identifier, the audit trace identifier and the revocation
+// reason. Revocation replaces content instead of hiding a message, so the
+// decision never requires a tombstone (ADR 0021 §11.1).
+func authorizeAdminRevoke(req Request) AuthzDecision {
+	if req.Actor.kind == ActorUnknown || !actorVerified(req.Actor) {
+		return deny(AuthzUnknownActor, 0)
+	}
+	// A user, system or GC executor actor must never reach this path, and an
+	// administrator must never be disguised as a user actor.
+	if req.Actor.kind != ActorIMAdmin {
+		return deny(AuthzActorNotAllowed, 0)
+	}
+	admin := req.Actor.userID
+	if admin == "" {
+		return deny(AuthzMissingCaller, 0)
+	}
+	// The permission must be explicitly granted to this very account. Holding
+	// an administrator account is never enough.
+	if req.AdminGrant.Permission != PermissionMessageRevoke {
+		return deny(AuthzPermissionNotGranted, 0)
+	}
+	if !req.AdminGrant.Valid() || req.AdminGrant.GranteeUserID != admin {
+		return deny(AuthzPermissionNotGranted, 0)
+	}
+	if req.ConversationID == "" || req.ConversationKind == ConversationUnknown {
+		return deny(AuthzUnknownConversation, 0)
+	}
+	if len(req.Targets) == 0 {
+		return deny(AuthzNoTargets, 0)
+	}
+	for _, t := range req.Targets {
+		if !t.Found || t.SendID == "" || t.Seq <= 0 {
+			return deny(AuthzTargetNotFound, t.Seq)
+		}
+	}
+	if req.OperationID == "" {
+		return deny(AuthzMissingOperationID, 0)
+	}
+	if req.AuditTraceID == "" {
+		return deny(AuthzMissingAuditTraceID, 0)
+	}
+	if req.Reason != ReasonRevoked {
+		return deny(AuthzRevokeReasonInvalid, 0)
+	}
+	d := allow()
+	d.RevokeKind = RevokeKindSystemAdmin
+	return d
 }

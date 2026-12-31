@@ -37,11 +37,36 @@ type AuditRecord struct {
 	AuthzReason       AuthzReason
 	DeniedSeq         int64
 	RequiresTombstone bool
+	// ConversationID and TargetSeqs identify what the operation targeted.
+	ConversationID string
+	TargetSeqs     []int64
+	// AdminGrant is the explicit permission evidence of an administrative
+	// operation and is the zero value for every other action.
+	AdminGrant Grant
+	// RevokeKind distinguishes a self revocation, a group manager revocation
+	// and a system administrator revocation.
+	RevokeKind RevokeKind
+	// AuditTraceID correlates the record with logs and storage writes. An
+	// administrative revocation must carry one.
+	AuditTraceID string
+	// AtMs is the server time of the decision in unix milliseconds.
+	AtMs int64
 }
 
 // NewAuditRecord fills an audit record from the request and its decision. It
-// performs no persistence and no I/O.
+// performs no persistence and no I/O, and leaves the server time and the
+// audit trace identifier unset.
 func NewAuditRecord(req Request, decision AuthzDecision) AuditRecord {
+	return NewAuditRecordAt(req, decision, 0, "")
+}
+
+// NewAuditRecordAt fills an audit record together with the server time and
+// the audit trace identifier. It performs no persistence and no I/O.
+func NewAuditRecordAt(req Request, decision AuthzDecision, atMs int64, auditTraceID string) AuditRecord {
+	seqs := make([]int64, 0, len(req.Targets))
+	for _, t := range req.Targets {
+		seqs = append(seqs, t.Seq)
+	}
 	return AuditRecord{
 		Action:            req.Action,
 		DeleteReason:      req.Reason,
@@ -53,5 +78,11 @@ func NewAuditRecord(req Request, decision AuthzDecision) AuditRecord {
 		AuthzReason:       decision.Reason,
 		DeniedSeq:         decision.DeniedSeq,
 		RequiresTombstone: decision.RequiresTombstone,
+		ConversationID:    req.ConversationID,
+		TargetSeqs:        seqs,
+		AdminGrant:        req.AdminGrant,
+		RevokeKind:        decision.RevokeKind,
+		AuditTraceID:      auditTraceID,
+		AtMs:              atMs,
 	}
 }

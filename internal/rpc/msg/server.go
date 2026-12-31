@@ -78,6 +78,11 @@ type msgServer struct {
 	// cannot check.
 	tombstones lifecycle.Store
 
+	// revokeGrants resolves the explicit grants of fine-grained
+	// administrative permissions. It denies every permission when no grant
+	// is configured, which is the default of a new deployment.
+	revokeGrants lifecycle.GrantVerifier
+
 	adminUserIDs []string
 }
 
@@ -143,6 +148,12 @@ func Start(ctx context.Context, config *Config, client discovery.SvcDiscoveryReg
 	if err != nil {
 		return err
 	}
+	// Fail closed at start up: an invalid permission grant must stop the
+	// service instead of running with an unusable grant.
+	revokeGrants, err := newGrantVerifier(config.Share.Permissions)
+	if err != nil {
+		return err
+	}
 	s := &msgServer{
 		MsgDatabase:            msgDatabase,
 		RegisterCenter:         client,
@@ -156,6 +167,7 @@ func Start(ctx context.Context, config *Config, client discovery.SvcDiscoveryReg
 		lock:                   redis.NewLock(rdb),
 		StreamMsgDatabase:      controller.NewStreamMsgDatabase(redis.NewStreamMsg(rdb)),
 		tombstones:             tombstones,
+		revokeGrants:           revokeGrants,
 		adminUserIDs:           config.Share.IMAdminUser.UserIDs,
 	}
 

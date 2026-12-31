@@ -46,3 +46,18 @@ internalRpc:
   self: ""
   credentials: []
 
+# permissions: explicit grants of fine-grained administrative permissions.
+# Every permission is denied until it is granted here; an administrator
+# account never implies a permission. A permission name follows
+# im.<resource>.<action>, the grantee is the account that may use it and
+# basis is the evidence recorded in the audit record. An invalid grant
+# makes the message service refuse to start.
+permissions:
+  grants: []
+  # - permission: im.message.revoke
+  #   granteeUserID: imAdmin
+  #   grantedBy: deploy-config
+  #   basis: ticket-2026-12-31
+  #   grantedAtMs: 0
+  #   source: config
+

@@ -129,12 +129,41 @@ const (
 	// AuthzExpiryReasonInvalid means a scheduled expiry carried a deletion
 	// reason other than ReasonExpired.
 	AuthzExpiryReasonInvalid
+	// AuthzPermissionNotGranted means an administrative operation was asked
+	// for without an explicit grant of the permission it requires. Holding an
+	// administrator account never implies the grant.
+	AuthzPermissionNotGranted
+	// AuthzMissingAuditTraceID means an administrative operation carried no
+	// audit trace identifier, so its audit record could not be correlated.
+	AuthzMissingAuditTraceID
+	// AuthzRevokeReasonInvalid means a revocation carried a deletion reason
+	// other than ReasonRevoked, so its audit record would misdescribe it.
+	AuthzRevokeReasonInvalid
+)
+
+// RevokeKind distinguishes who performed a revocation, so a client and an
+// audit record can tell a self revocation from a group manager revocation and
+// from a system administrator revocation (maintainer decision 2026-12-31).
+type RevokeKind int
+
+const (
+	RevokeKindUnknown RevokeKind = iota
+	// RevokeKindSelf is the sender revoking their own message.
+	RevokeKindSelf
+	// RevokeKindGroupManager is a group owner or group administrator revoking
+	// another member's message.
+	RevokeKindGroupManager
+	// RevokeKindSystemAdmin is an IM administrator holding the explicit
+	// im.message.revoke permission.
+	RevokeKindSystemAdmin
 )
 
 // AuthzDecision is the result of an authorization check.
 type AuthzDecision struct {
 	Allowed bool
 	Reason  AuthzReason
+	// RevokeKind is set by the revocation policies only.
+	RevokeKind RevokeKind
 	// DeniedSeq is the first sequence that caused a refusal, or zero.
 	DeniedSeq int64
 	// RequiresTombstone is true when the action mandates persisting a

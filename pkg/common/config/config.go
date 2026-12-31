@@ -719,6 +719,28 @@ type Share struct {
 	MultiLogin     MultiLogin     `yaml:"multiLogin"`
 	RPCMaxBodySize MaxRequestBody `yaml:"rpcMaxBodySize"`
 	InternalRPC    InternalRPC    `yaml:"internalRpc"`
+	Permissions    Permissions    `yaml:"permissions"`
+}
+
+// Permissions holds the explicit grants of fine-grained administrative
+// permissions (maintainer decision 2026-12-31). Every permission is denied
+// until it is granted here: holding an administrator account never implies
+// a permission. An empty grant list therefore denies every permission,
+// which is the default of a new deployment.
+type Permissions struct {
+	Grants []PermissionGrant `yaml:"grants"`
+}
+
+// PermissionGrant is one explicit grant of one permission to one account.
+// Basis is the evidence recorded in the audit record, so a grant without a
+// basis is refused and the service does not start.
+type PermissionGrant struct {
+	Permission    string `yaml:"permission"`
+	GranteeUserID string `yaml:"granteeUserID"`
+	GrantedBy     string `yaml:"grantedBy"`
+	Basis         string `yaml:"basis"`
+	GrantedAtMs   int64  `yaml:"grantedAtMs"`
+	Source        string `yaml:"source"`
 }
 
 // InternalRPC configures the standalone cross-instance RPC entry
