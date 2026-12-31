@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"sort"
 
 	"github.com/openimsdk/protocol/group"
@@ -143,14 +144,28 @@ func PushMsgReqFields(m *push.PushMsgReq) []any {
 // never serialized into the log line, so tips payloads that embed message
 // content cannot be disclosed through it.
 func ProtoMessageFields(m any) []any {
+	return ProtoMessageFieldsAs("msgType", "msgBytes", m)
+}
+
+// ProtoMessageFieldsAs is ProtoMessageFields under caller-chosen key names, so
+// that one log line can describe both a request and a response without the two
+// descriptors colliding. Empty key names fall back to the ProtoMessageFields
+// defaults.
+func ProtoMessageFieldsAs(typeKey, bytesKey string, m any) []any {
+	if typeKey == "" {
+		typeKey = "msgType"
+	}
+	if bytesKey == "" {
+		bytesKey = "msgBytes"
+	}
 	if m == nil {
-		return []any{"msgType", "", "msgBytes", 0}
+		return []any{typeKey, "", bytesKey, 0}
 	}
 	var size int
 	if pm, ok := m.(proto.Message); ok {
 		size = proto.Size(pm)
 	}
-	return []any{"msgType", fmt.Sprintf("%T", m), "msgBytes", size}
+	return []any{typeKey, fmt.Sprintf("%T", m), bytesKey, size}
 }
 
 // Join concatenates several key/value field lists into a single slice.
@@ -231,6 +246,39 @@ func SecretFields(name, value string) []any {
 	}
 	return []any{name + "Present", value != ""}
 }
+
+// RedactedError returns an error whose message is err.Error() with
+// secret-looking values masked, so that an error carrying a credential (for
+// example the published tools tokenverify wrapper, which appends
+// "token=<jwt>" to the error context) cannot disclose it through a log call.
+// It returns nil for a nil error and never returns the original error value.
+//
+// Masking is defence in depth on top of not logging payloads at all: it
+// removes JWT-looking values and key/value pairs whose key names a credential.
+// It is not a guarantee that an arbitrary secret shape is masked.
+func RedactedError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return redactedError{msg: RedactSecrets(err.Error())}
+}
+
+// RedactSecrets masks JWT-looking values and credential-shaped key/value
+// pairs in s.
+func RedactSecrets(s string) string {
+	s = jwtPattern.ReplaceAllString(s, "[REDACTED_JWT]")
+	return kvSecretPattern.ReplaceAllString(s, "${1}${2}[REDACTED]")
+}
+
+var (
+	jwtPattern      = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*`)
+	kvSecretPattern = regexp.MustCompile(
+		`(?i)\b(token|secret|password|authorization|api[_-]?key)\b("?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;)\]}]+)`)
+)
+
+type redactedError struct{ msg string }
+
+func (e redactedError) Error() string { return e.msg }
 
 // PushMessagesFields returns non-sensitive key/value pairs for a
 // sdkws.PushMessages payload: the conversation count and IDs (the ID list is
