@@ -15,12 +15,14 @@
 package internalrpc
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
+	"github.com/spf13/viper"
 	"gopkg.in/yaml.v3"
 )
 
@@ -454,5 +456,52 @@ internalRpc:
 	}
 	if off.Enabled() {
 		t.Fatal("guard is enabled for a disabled entry")
+	}
+}
+
+// TestNewFromViperConfiguration decodes the same document through the loader
+// the standalone process actually uses (viper with config.ApplyDecoderConfig),
+// so a key that only the yaml decoder understands cannot pass unnoticed.
+func TestNewFromViperConfiguration(t *testing.T) {
+	const document = `
+secret: share-secret-is-not-a-credential
+internalRpc:
+  enabled: true
+  self: node-a
+  credentials:
+    - id: node-a
+      secret: A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6
+      allowMethods:
+        - /openim.msggateway.msgGateway/GetUsersOnlineStatus
+  allowSourceCIDRs:
+    - 192.0.2.0/24
+  rateLimitPerSecond: 100
+  rateLimitBurst: 10
+  invokeTimeoutMs: 5000
+`
+	v := viper.New()
+	v.SetConfigType(config.StructTagName)
+	if err := v.ReadConfig(bytes.NewReader([]byte(document))); err != nil {
+		t.Fatalf("read config returned %v", err)
+	}
+	var share config.Share
+	if err := v.Unmarshal(&share, config.ApplyDecoderConfig); err != nil {
+		t.Fatalf("unmarshal returned %v", err)
+	}
+	guard, err := New(share)
+	if err != nil {
+		t.Fatalf("New returned %v, want no error", err)
+	}
+	if !guard.Enabled() {
+		t.Fatal("guard is not enabled for a complete configuration")
+	}
+	if err := guard.CheckSource("192.0.2.7:9000"); err != nil {
+		t.Fatalf("CheckSource = %v, want no error", err)
+	}
+	if err := guard.Allow("node-a"); err != nil {
+		t.Fatalf("Allow = %v, want no error", err)
+	}
+	if got := guard.InvokeTimeout(); got != 5*time.Second {
+		t.Fatalf("InvokeTimeout = %v, want 5s", got)
 	}
 }

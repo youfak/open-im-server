@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -57,16 +58,21 @@ func init() {
 
 func main() {
 	var (
-		configPath string
-		index      int
+		configPath    string
+		index         int
+		preflightMode bool
 	)
 	flag.StringVar(&configPath, "c", "", "config path")
 	flag.IntVar(&index, "i", 0, "start index")
+	flag.BoolVar(&preflightMode, "preflight", false, "report what an upgrade changes for the cross-instance rpc entry and exit")
 	flag.Parse()
 	if configPath == "" {
 		_, _ = fmt.Fprintln(os.Stderr, "config path is empty")
 		os.Exit(1)
 		return
+	}
+	if preflightMode {
+		os.Exit(preflight(configPath, os.Stdout))
 	}
 	cmd := newCmds(configPath, index)
 	putCmd(cmd, false, auth.Start)
@@ -496,6 +502,22 @@ func startRedisServerRegister(ctx context.Context, cfg *serverConfig, client dis
 		})
 	} else {
 		log.ZWarn(ctx, "cross-instance rpc entry is disabled: this instance neither calls nor accepts calls from other instances and does not advertise itself as a gateway target", nil)
+		// Report the upgrade impact with real numbers: the peers that are
+		// registered but can no longer be reached. A failure here is not fatal,
+		// the entry stays disabled either way.
+		if addrs, err := gateway.GetGatewayAddrs(ctx); err != nil {
+			log.ZDebug(ctx, "cross-instance rpc preflight could not read the registered gateways", "error", err)
+		} else {
+			others := 0
+			for _, addr := range addrs {
+				if addr != selfAddr {
+					others++
+				}
+			}
+			if others > 0 {
+				log.ZWarn(ctx, "cross-instance fan-out is stopped while other standalone instances are registered", nil, "otherInstances", others)
+			}
+		}
 	}
 	register := func() {
 		if !guard.Enabled() {
@@ -528,4 +550,27 @@ func startRedisServerRegister(ctx context.Context, cfg *serverConfig, client dis
 			return context.Cause(ctx)
 		}
 	}
+}
+
+// preflight reports what an upgrade to this build changes for the
+// cross-instance rpc entry, without starting any service. It returns the
+// process exit code: 1 when this build would refuse to start with the
+// entry configuration, 0 otherwise. A warning does not fail the check:
+// it reports a behaviour change or an untreated risk the operator decides on.
+func preflight(configPath string, out io.Writer) int {
+	data, err := os.ReadFile(filepath.Join(configPath, config.ShareFileName))
+	if err != nil {
+		fmt.Fprintf(out, "preflight: read %s: %v\n", config.ShareFileName, err)
+		return 1
+	}
+	findings, err := internalrpc.DiagnoseDocument(data)
+	if err != nil {
+		fmt.Fprintf(out, "preflight: parse %s: %v\n", config.ShareFileName, err)
+		return 1
+	}
+	fmt.Fprint(out, internalrpc.Report(findings))
+	if internalrpc.HasBlocking(findings) {
+		return 1
+	}
+	return 0
 }
