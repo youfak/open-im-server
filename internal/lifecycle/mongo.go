@@ -429,6 +429,78 @@ func (s *MongoStore) HiddenForEveryone(ctx context.Context, conversationID strin
 	return hidden, nil
 }
 
+// HiddenCount implements Store. It counts the distinct sequences of the
+// closed interval [from, through] hidden from userID, bounded by the
+// conversation records rather than by the interval width, and it never
+// modifies the ledger.
+func (s *MongoStore) HiddenCount(ctx context.Context, conversationID string, userID string, from, through int64) (int64, error) {
+	if conversationID == "" || userID == "" || from <= 0 {
+		return 0, ErrInvalidArgument
+	}
+	if from > through {
+		return 0, nil
+	}
+
+	intervals := make([]seqInterval, 0)
+	// Every range record of the conversation is read and checked, exactly
+	// like MemoryStore and Hidden: a corrupt record cannot pass as visible.
+	rcur, err := s.ranges.Find(ctx, bson.M{"conversation_id": conversationID})
+	if err != nil {
+		return 0, err
+	}
+	defer rcur.Close(ctx)
+	for rcur.Next(ctx) {
+		var d rangeDoc
+		if err := rcur.Decode(&d); err != nil {
+			return 0, err
+		}
+		r := fromRangeDoc(d)
+		if !r.Valid() {
+			return 0, ErrUnreadableRecord
+		}
+		if !r.HidesUser(userID) {
+			continue
+		}
+		lo := r.From
+		if lo < from {
+			lo = from
+		}
+		hi := r.Through
+		if hi > through {
+			hi = through
+		}
+		if lo <= hi {
+			intervals = append(intervals, seqInterval{from: lo, through: hi})
+		}
+	}
+	if err := rcur.Err(); err != nil {
+		return 0, err
+	}
+
+	cur, err := s.tombstones.Find(ctx, bson.M{
+		"conversation_id": conversationID,
+		"seq":             bson.M{"$gte": from, "$lte": through},
+	})
+	if err != nil {
+		return 0, err
+	}
+	defer cur.Close(ctx)
+	singles := make([]int64, 0)
+	for cur.Next(ctx) {
+		var d tombstoneDoc
+		if err := cur.Decode(&d); err != nil {
+			return 0, err
+		}
+		if fromDoc(d).Hides(userID) {
+			singles = append(singles, d.Seq)
+		}
+	}
+	if err := cur.Err(); err != nil {
+		return 0, err
+	}
+	return countHiddenUnion(intervals, singles), nil
+}
+
 // List implements Store. A page never splits one version.
 func (s *MongoStore) List(ctx context.Context, conversationID string, userID string, sinceDeleteVersion int64, limit int) (Page, error) {
 	if conversationID == "" || userID == "" {

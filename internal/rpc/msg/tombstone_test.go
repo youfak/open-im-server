@@ -39,6 +39,10 @@ func (f failingStore) HiddenForEveryone(context.Context, string, []int64) (map[i
 	return nil, f.err
 }
 
+func (f failingStore) HiddenCount(context.Context, string, string, int64, int64) (int64, error) {
+	return 0, f.err
+}
+
 func (f failingStore) List(context.Context, string, string, int64, int) (lifecycle.Page, error) {
 	return lifecycle.Page{}, f.err
 }

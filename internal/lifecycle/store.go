@@ -47,6 +47,24 @@ type Store interface {
 	// as visible.
 	Hidden(ctx context.Context, conversationID string, userID string, seqs []int64) (map[int64]bool, error)
 
+	// HiddenCount returns how many sequences in the closed interval
+	// [from, through] are removed from userID's view.
+	//
+	// Rules:
+	//   - conversationID and userID must be non-empty and from must be
+	//     positive; a malformed argument returns ErrInvalidArgument;
+	//   - an empty interval (from > through) returns zero, not an error;
+	//   - single-sequence tombstones and range tombstones are both counted,
+	//     and a sequence covered by both is counted exactly once;
+	//   - ScopeForMe is isolated to userID, ScopeForEveryone applies to every
+	//     account, and an unknown scope hides from everyone;
+	//   - a stored record that cannot be interpreted returns
+	//     ErrUnreadableRecord;
+	//   - the call is read-only: it never writes, removes or compacts a
+	//     record, and it is bounded by the conversation's ledger records
+	//     rather than by the width of the interval.
+	HiddenCount(ctx context.Context, conversationID string, userID string, from, through int64) (int64, error)
+
 	// HiddenForEveryone reports which of the given sequences are removed from
 	// every account's view.
 	//

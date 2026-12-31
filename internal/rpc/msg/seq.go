@@ -19,6 +19,7 @@ import (
 	"errors"
 	"sort"
 
+	"github.com/openimsdk/open-im-server/v3/pkg/common/servererrs"
 	pbmsg "github.com/openimsdk/protocol/msg"
 	"github.com/redis/go-redis/v9"
 )
@@ -48,11 +49,42 @@ func (m *msgServer) GetHasReadSeqs(ctx context.Context, req *pbmsg.GetHasReadSeq
 }
 
 func (m *msgServer) GetMsgByConversationIDs(ctx context.Context, req *pbmsg.GetMsgByConversationIDsReq) (*pbmsg.GetMsgByConversationIDsResp, error) {
-	Msgs, err := m.MsgDatabase.FindOneByDocIDs(ctx, req.ConversationIDs, req.MaxSeqs)
+	// The conversation summary is a read path and must be filtered with the
+	// deleting user's view. A client that does not send userID yet cannot be
+	// served safely: without it the ledger cannot be asked, so the request is
+	// refused instead of returning an unfiltered summary.
+	if req.UserID == "" {
+		return nil, servererrs.ErrArgs.WrapMsg("userID is required to filter deleted messages")
+	}
+	// Fail closed: without the deletion ledger nothing can be checked.
+	if m.tombstones == nil {
+		return nil, servererrs.ErrInternalServer.WrapMsg("deletion evidence is not available")
+	}
+	msgs, err := m.MsgDatabase.FindOneByDocIDs(ctx, req.ConversationIDs, req.MaxSeqs)
 	if err != nil {
 		return nil, err
 	}
-	return &pbmsg.GetMsgByConversationIDsResp{MsgDatas: Msgs}, nil
+	for conversationID, msg := range msgs {
+		if msg == nil {
+			delete(msgs, conversationID)
+			continue
+		}
+		// The summary was read from exactly req.MaxSeqs[conversationID], so
+		// that value is the authoritative sequence of this message. A stored
+		// sequence that disagrees must not decide what the ledger is asked
+		// about: the answer would then concern another message.
+		if authoritative, ok := req.MaxSeqs[conversationID]; ok {
+			msg.Seq = authoritative
+		}
+	}
+	// A deleted summary must be replaced by the newest message that is still
+	// visible (AGENTS.md section 39), exactly like GetLastMessage does.
+	filtered, err := m.filterHiddenLast(ctx, m.messageSource(), req.UserID, msgs)
+	if err != nil {
+		// An error must never fall back to the unfiltered summary.
+		return nil, err
+	}
+	return &pbmsg.GetMsgByConversationIDsResp{MsgDatas: filtered}, nil
 }
 
 func (m *msgServer) SetUserConversationsMinSeq(ctx context.Context, req *pbmsg.SetUserConversationsMinSeqReq) (*pbmsg.SetUserConversationsMinSeqResp, error) {

@@ -19,6 +19,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/openimsdk/open-im-server/v3/internal/lifecycle"
 	"github.com/openimsdk/open-im-server/v3/pkg/authverify"
 	"github.com/openimsdk/open-im-server/v3/pkg/dbbuild"
 	"github.com/openimsdk/open-im-server/v3/pkg/rpcli"
@@ -56,6 +57,9 @@ type conversationServer struct {
 	userClient    *rpcli.UserClient
 	msgClient     *rpcli.MsgClient
 	groupClient   *rpcli.GroupClient
+	// tombstones is the deletion evidence. It must be present: a server that
+	// cannot read it must refuse to count messages it cannot check.
+	tombstones lifecycle.Store
 }
 
 type Config struct {
@@ -98,12 +102,21 @@ func Start(ctx context.Context, config *Config, client discovery.SvcDiscoveryReg
 
 	msgClient := rpcli.NewMsgClient(msgConn)
 
+	// Fail closed at start up: without the deletion ledger the service must
+	// not run at all, because it could not exclude deleted messages from an
+	// unread count.
+	tombstones, err := lifecycle.NewMongoStore(mgocli.GetDB())
+	if err != nil {
+		return err
+	}
+
 	cs := conversationServer{
 		config:        config,
 		webhookClient: webhook.NewWebhookClient(config.WebhooksConfig.URL),
 		userClient:    rpcli.NewUserClient(userConn),
 		groupClient:   rpcli.NewGroupClient(groupConn),
 		msgClient:     msgClient,
+		tombstones:    tombstones,
 	}
 
 	cs.conversationNotificationSender = NewConversationNotificationSender(&config.NotificationConfig, msgClient)
@@ -160,7 +173,7 @@ func (c *conversationServer) GetSortedConversationList(ctx context.Context, req 
 		return nil, err
 	}
 
-	chatLogs, err := c.msgClient.GetMsgByConversationIDs(ctx, conversationIDs, maxSeqs)
+	chatLogs, err := c.msgClient.GetMsgByConversationIDs(ctx, conversationIDs, maxSeqs, req.UserID)
 	if err != nil {
 		return nil, err
 	}
@@ -178,7 +191,10 @@ func (c *conversationServer) GetSortedConversationList(ctx context.Context, req 
 	var unreadTotal int64
 	conversation_unreadCount := make(map[string]int64)
 	for conversationID, maxSeq := range maxSeqs {
-		unreadCount := maxSeq - hasReadSeqs[conversationID]
+		unreadCount, err := c.countUnread(ctx, conversationID, req.UserID, maxSeq, hasReadSeqs[conversationID])
+		if err != nil {
+			return nil, err
+		}
 		conversation_unreadCount[conversationID] = unreadCount
 		unreadTotal += unreadCount
 	}
@@ -219,6 +235,41 @@ func (c *conversationServer) GetSortedConversationList(ctx context.Context, req 
 
 	resp.ConversationElems = datautil.Paginate(resp.ConversationElems, int(req.Pagination.GetPageNumber()), int(req.Pagination.GetShowNumber()))
 	return resp, nil
+}
+
+// countUnread returns how many messages after hasReadSeq up to maxSeq are
+// still visible to userID.
+//
+// A message hidden by the deletion ledger is never counted as unread:
+// ScopeForMe affects only userID, ScopeForEveryone and an unknown scope affect
+// every account, and a message covered by both a single and a range record is
+// excluded once. The count is never negative. A ledger that cannot answer
+// refuses the request instead of returning an unfiltered count.
+func (c *conversationServer) countUnread(ctx context.Context, conversationID string, userID string, maxSeq int64, hasReadSeq int64) (int64, error) {
+	if conversationID == "" || userID == "" {
+		return 0, servererrs.ErrArgs.WrapMsg("conversationID and userID are required to count unread messages")
+	}
+	if c.tombstones == nil {
+		return 0, servererrs.ErrInternalServer.WrapMsg("deletion evidence is not available")
+	}
+	if maxSeq <= 0 {
+		return 0, nil
+	}
+	if hasReadSeq < 0 {
+		hasReadSeq = 0
+	}
+	if maxSeq <= hasReadSeq {
+		return 0, nil
+	}
+	hidden, err := c.tombstones.HiddenCount(ctx, conversationID, userID, hasReadSeq+1, maxSeq)
+	if err != nil {
+		return 0, servererrs.ErrInternalServer.WrapMsg("deletion evidence could not be read")
+	}
+	unread := maxSeq - hasReadSeq - hidden
+	if unread < 0 {
+		unread = 0
+	}
+	return unread, nil
 }
 
 func (c *conversationServer) GetAllConversations(ctx context.Context, req *pbconversation.GetAllConversationsReq) (*pbconversation.GetAllConversationsResp, error) {

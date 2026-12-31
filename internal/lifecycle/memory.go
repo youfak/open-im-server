@@ -178,6 +178,61 @@ func (s *MemoryStore) HiddenForEveryone(_ context.Context, conversationID string
 	return hidden, nil
 }
 
+// HiddenCount implements Store. It counts the distinct sequences of the
+// closed interval [from, through] hidden from userID, bounded by the
+// conversation records rather than by the interval width, and it never
+// modifies the ledger.
+func (s *MemoryStore) HiddenCount(_ context.Context, conversationID string, userID string, from, through int64) (int64, error) {
+	if conversationID == "" || userID == "" || from <= 0 {
+		return 0, ErrInvalidArgument
+	}
+	if from > through {
+		return 0, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	intervals := make([]seqInterval, 0)
+	for _, r := range s.ranges {
+		if r.ConversationID != conversationID {
+			continue
+		}
+		if !r.Valid() {
+			// A stored record that cannot be interpreted must never be
+			// counted as "nothing is hidden".
+			return 0, ErrUnreadableRecord
+		}
+		if !r.HidesUser(userID) {
+			continue
+		}
+		lo := r.From
+		if lo < from {
+			lo = from
+		}
+		hi := r.Through
+		if hi > through {
+			hi = through
+		}
+		if lo <= hi {
+			intervals = append(intervals, seqInterval{from: lo, through: hi})
+		}
+	}
+	singles := make([]int64, 0)
+	for _, t := range s.tombstones {
+		if t.ConversationID != conversationID {
+			continue
+		}
+		if t.Seq < from || t.Seq > through {
+			continue
+		}
+		if t.Hides(userID) {
+			singles = append(singles, t.Seq)
+		}
+	}
+	return countHiddenUnion(intervals, singles), nil
+}
+
 // List implements Store.
 func (s *MemoryStore) List(_ context.Context, conversationID string, userID string, sinceDeleteVersion int64, limit int) (Page, error) {
 	if conversationID == "" || userID == "" {
