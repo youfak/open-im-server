@@ -74,6 +74,7 @@ func RegistryAll() {
 	RegistryUser()
 	RegistryRpc()
 	RegistryTransfer()
+	RegistryCron()
 }
 
 func Start(listener net.Listener) error {
