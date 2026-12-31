@@ -479,12 +479,12 @@ func (ws *WsServer) handlerError(ctx *UserConnContext, w http.ResponseWriter, r 
 	}
 	conn, upgradeErr := ws.websocket.Upgrade(w, r, nil)
 	if upgradeErr != nil {
-		log.ZWarn(ctx, "websocket upgrade failed", upgradeErr, "respErr", err, "respBytes", len(data))
+		log.ZWarn(ctx, "websocket upgrade failed", upgradeErr, "respBytes", len(data))
 		return
 	}
 	defer conn.Close()
 	if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
-		log.ZWarn(ctx, "WriteMessage failed", err, "respErr", err, "respBytes", len(data))
+		log.ZWarn(ctx, "WriteMessage failed", err, "respBytes", len(data))
 		return
 	}
 }
