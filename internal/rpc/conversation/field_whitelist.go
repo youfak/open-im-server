@@ -17,6 +17,7 @@ package conversation
 import (
 	"context"
 	"sync/atomic"
+	"time"
 
 	dbModel "github.com/openimsdk/open-im-server/v3/pkg/common/storage/model"
 	pbconversation "github.com/openimsdk/protocol/conversation"
@@ -175,6 +176,82 @@ func guardProtectedConversationFields(ctx context.Context, entry string, req *pb
 		if ignored {
 			recordIgnoredProtectedField(ctx, entry, field.name, protectedFieldUnchanged)
 		}
+	}
+	return nil
+}
+
+// setConversationFields maps a whole conversation request onto the
+// whitelisted document fields. No protected field is ever produced here, so
+// this entry can neither write nor reset a watermark.
+func setConversationFields(req *pbconversation.Conversation) map[string]any {
+	m := make(map[string]any)
+	if req == nil {
+		return m
+	}
+	m["recv_msg_opt"] = req.RecvMsgOpt
+	m["is_pinned"] = req.IsPinned
+	m["is_private_chat"] = req.IsPrivateChat
+	m["burn_duration"] = req.BurnDuration
+	m["group_at_type"] = req.GroupAtType
+	m["attached_info"] = req.AttachedInfo
+	m["ex"] = req.Ex
+	m["is_msg_destruct"] = req.IsMsgDestruct
+	m["msg_destruct_time"] = req.MsgDestructTime
+	if req.LatestMsgDestructTime != 0 {
+		m["latest_msg_destruct_time"] = time.UnixMilli(req.LatestMsgDestructTime)
+	}
+	return m
+}
+
+// guardSetConversation decides what the deprecated single conversation entry
+// must do with the protected fields of a whole conversation request.
+//
+// The protocol message carries the watermarks as plain fields, so an absent
+// value cannot be told apart from a zero one: a zero is treated as not
+// supplied and is not counted, and no watermark is ever written because the
+// field builder never produces one. A watermark that carries the value the
+// server already stores is ignored and counted. Any other watermark, and any
+// change to the identity of an existing conversation, refuses the request.
+func guardSetConversation(ctx context.Context, req *pbconversation.Conversation, stored *dbModel.Conversation) error {
+	if req == nil {
+		return nil
+	}
+	found := stored != nil
+	watermarks := []struct {
+		name      string
+		requested int64
+		read      func(*dbModel.Conversation) int64
+	}{
+		{"min_seq", req.MinSeq, func(c *dbModel.Conversation) int64 { return c.MinSeq }},
+		{"max_seq", req.MaxSeq, func(c *dbModel.Conversation) int64 { return c.MaxSeq }},
+	}
+	for _, field := range watermarks {
+		var storedValue int64
+		if found {
+			storedValue = field.read(stored)
+		}
+		switch decideProtectedField(field.requested != 0, field.requested, storedValue, found) {
+		case protectedFieldRefused:
+			return errs.ErrArgs.WrapMsg("protected conversation field cannot be modified",
+				"entry", "SetConversation", "field", field.name)
+		case protectedFieldUnchanged:
+			recordIgnoredProtectedField(ctx, "SetConversation", field.name, protectedFieldUnchanged)
+		}
+	}
+	if !found {
+		return nil
+	}
+	if req.ConversationType != 0 && req.ConversationType != stored.ConversationType {
+		return errs.ErrArgs.WrapMsg("conversation identity cannot be modified",
+			"entry", "SetConversation", "field", "conversation_type")
+	}
+	if req.UserID != "" && req.UserID != stored.UserID {
+		return errs.ErrArgs.WrapMsg("conversation identity cannot be modified",
+			"entry", "SetConversation", "field", "user_id")
+	}
+	if req.GroupID != "" && req.GroupID != stored.GroupID {
+		return errs.ErrArgs.WrapMsg("conversation identity cannot be modified",
+			"entry", "SetConversation", "field", "group_id")
 	}
 	return nil
 }

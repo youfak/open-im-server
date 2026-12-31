@@ -309,25 +309,76 @@ func (c *conversationServer) getConversations(ctx context.Context, ownerUserID s
 }
 
 // Deprecated
+//
+// The write target is the owner of the conversation, so the owner is what
+// must be authorized: checking the peer would let any caller write into
+// another account's conversation. The entry keeps its whole document
+// semantics for the whitelisted fields only; every protected field is
+// decided by guardSetConversation and is never written here.
 func (c *conversationServer) SetConversation(ctx context.Context, req *pbconversation.SetConversationReq) (*pbconversation.SetConversationResp, error) {
-	if err := authverify.CheckAccess(ctx, req.GetConversation().GetUserID()); err != nil {
+	if req == nil || req.Conversation == nil {
+		return nil, errs.ErrArgs.WrapMsg("conversation is empty")
+	}
+	ownerUserID := req.Conversation.OwnerUserID
+	if ownerUserID == "" {
+		return nil, errs.ErrArgs.WrapMsg("owner_user_id is empty")
+	}
+	if req.Conversation.ConversationID == "" {
+		return nil, errs.ErrArgs.WrapMsg("conversation_id is empty")
+	}
+	if err := authverify.CheckAccess(ctx, ownerUserID); err != nil {
 		return nil, err
 	}
-	var conversation dbModel.Conversation
-	conversation.CreateTime = time.Now()
-
-	if err := datautil.CopyStructFields(&conversation, req.Conversation); err != nil {
-		return nil, err
-	}
-	err := c.conversationDatabase.SetUserConversations(ctx, req.Conversation.OwnerUserID, []*dbModel.Conversation{&conversation})
+	existing, err := c.conversationDatabase.FindConversations(ctx, ownerUserID, []string{req.Conversation.ConversationID})
 	if err != nil {
 		return nil, err
 	}
-	c.conversationNotificationSender.ConversationChangeNotification(ctx, req.Conversation.OwnerUserID, []string{req.Conversation.ConversationID})
-	resp := &pbconversation.SetConversationResp{}
-	return resp, nil
+	var stored *dbModel.Conversation
+	if len(existing) > 0 {
+		stored = existing[0]
+	}
+	if err := guardSetConversation(ctx, req.Conversation, stored); err != nil {
+		return nil, err
+	}
+	if stored != nil {
+		m := setConversationFields(req.Conversation)
+		if err := onlyUpdatableFields(m); err != nil {
+			return nil, err
+		}
+		if len(m) > 0 {
+			if err := c.conversationDatabase.UpdateUsersConversationField(ctx, []string{ownerUserID}, req.Conversation.ConversationID, m); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		conversation := dbModel.Conversation{
+			OwnerUserID:      ownerUserID,
+			ConversationID:   req.Conversation.ConversationID,
+			ConversationType: req.Conversation.ConversationType,
+			UserID:           req.Conversation.UserID,
+			GroupID:          req.Conversation.GroupID,
+			CreateTime:       time.Now(),
+			RecvMsgOpt:       req.Conversation.RecvMsgOpt,
+			IsPinned:         req.Conversation.IsPinned,
+			IsPrivateChat:    req.Conversation.IsPrivateChat,
+			BurnDuration:     req.Conversation.BurnDuration,
+			GroupAtType:      req.Conversation.GroupAtType,
+			AttachedInfo:     req.Conversation.AttachedInfo,
+			Ex:               req.Conversation.Ex,
+			IsMsgDestruct:    req.Conversation.IsMsgDestruct,
+			MsgDestructTime:  req.Conversation.MsgDestructTime,
+		}
+		if req.Conversation.LatestMsgDestructTime != 0 {
+			conversation.LatestMsgDestructTime = time.UnixMilli(req.Conversation.LatestMsgDestructTime)
+		}
+		// A new conversation keeps every protected field at its server default.
+		if err := c.conversationDatabase.SetUserConversations(ctx, ownerUserID, []*dbModel.Conversation{&conversation}); err != nil {
+			return nil, err
+		}
+	}
+	c.conversationNotificationSender.ConversationChangeNotification(ctx, ownerUserID, []string{req.Conversation.ConversationID})
+	return &pbconversation.SetConversationResp{}, nil
 }
-
 func (c *conversationServer) SetConversations(ctx context.Context, req *pbconversation.SetConversationsReq) (*pbconversation.SetConversationsResp, error) {
 	for _, userID := range req.UserIDs {
 		if err := authverify.CheckAccess(ctx, userID); err != nil {
