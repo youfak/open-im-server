@@ -24,11 +24,20 @@ import (
 	"github.com/openimsdk/protocol/constant"
 	"github.com/openimsdk/protocol/sdkws"
 	"github.com/openimsdk/tools/errs"
+	"github.com/openimsdk/tools/log"
 )
 
 // emptyQuoteContent is what an embedded quoted message carries once its
 // original content may no longer be shown.
 const emptyQuoteContent = "{}"
+
+// blankQuoteMessage is the whole content of a quote message that cannot be
+// parsed: nothing of it may be shown, because what it embeds is unknown.
+const blankQuoteMessage = "{}"
+
+// legacyEmptyQuoteContent is the base64 form of an empty object some clients
+// store as the content of a quoted message.
+const legacyEmptyQuoteContent = "e30="
 
 // quoteMsgData is the message a quote message embeds.
 type quoteMsgData struct {
@@ -81,8 +90,27 @@ func quoteConversationID(msg *model.MsgInfoModel) string {
 	return msgprocessor.GetConversationIDByMsg(convert.MsgDB2Pb(msg.Msg))
 }
 
+// parseQuote returns the parsed content of a quote message, or nil when the
+// message embeds nothing.
+func parseQuote(msg *model.MsgInfoModel) (*quoteContent, error) {
+	if msg == nil || msg.Msg == nil {
+		return nil, nil
+	}
+	if msg.Msg.ContentType != constant.Quote || msg.Msg.Content == "" {
+		return nil, nil
+	}
+	var content quoteContent
+	if err := json.Unmarshal([]byte(msg.Msg.Content), &content); err != nil {
+		return nil, errs.WrapMsg(err, "quote message content is invalid")
+	}
+	if content.QuoteMessage == nil {
+		return nil, nil
+	}
+	return &content, nil
+}
+
 // applyQuoteFilter makes sure the message a quote message embeds may still be
-// shown.
+// shown, and refuses the read when it cannot be checked.
 //
 // A quote message stores a copy of the quoted message, so a revoked or
 // deleted message stays readable through every quote of it unless the
@@ -94,25 +122,43 @@ func quoteConversationID(msg *model.MsgInfoModel) string {
 // with its original content, and a failure to read or to rewrite refuses the
 // whole read: no path may fall back to the embedded original.
 func (db *commonMsgDatabase) applyQuoteFilter(ctx context.Context, userID, conversationID string, msg *model.MsgInfoModel) error {
-	if msg == nil || msg.Msg == nil {
-		return nil
+	content, err := parseQuote(msg)
+	if err != nil || content == nil {
+		return err
 	}
-	if msg.Msg.ContentType != constant.Quote || msg.Msg.Content == "" {
-		return nil
-	}
-	var content quoteContent
-	if err := json.Unmarshal([]byte(msg.Msg.Content), &content); err != nil {
-		return errs.WrapMsg(err, "quote message content is invalid")
-	}
+	return db.rewriteQuote(ctx, nil, userID, conversationID, msg, content)
+}
+
+// rewriteQuote decides what the embedded quoted message may carry and writes
+// the result back.
+//
+// An error means the quoted message could not be read or the content could
+// not be rewritten; the caller decides whether to refuse the read or to blank
+// the embedded copy. cache may be nil.
+func (db *commonMsgDatabase) rewriteQuote(ctx context.Context, cache map[int64][]*model.MsgInfoModel, userID, conversationID string, msg *model.MsgInfoModel, content *quoteContent) error {
 	quoted := content.QuoteMessage
 	if quoted == nil {
 		return nil
 	}
-	hide := true
+	changed := false
+	if quoted.Content == legacyEmptyQuoteContent {
+		quoted.Content = emptyQuoteContent
+		changed = true
+	}
+	// A quote that already carries a revocation notification embeds nothing
+	// of the original content.
+	hide := quoted.ContentType != constant.MsgRevokeNotification
 	if quoted.Seq > 0 && conversationID != "" {
-		msgs, err := db.msgDocDatabase.GetMsgBySeqIndexIn1Doc(ctx, userID, db.msgTable.GetDocID(conversationID, quoted.Seq), []int64{quoted.Seq})
-		if err != nil {
-			return err
+		msgs, ok := cachedQuotedMessages(cache, quoted.Seq)
+		if !ok {
+			looked, err := db.msgDocDatabase.GetMsgBySeqIndexIn1Doc(ctx, userID, db.msgTable.GetDocID(conversationID, quoted.Seq), []int64{quoted.Seq})
+			if err != nil {
+				return err
+			}
+			msgs = looked
+			if cache != nil {
+				cache[quoted.Seq] = looked
+			}
 		}
 		if stored := quotedMessageOf(msgs, quoted.Seq); stored != nil {
 			switch {
@@ -124,24 +170,38 @@ func (db *commonMsgDatabase) applyQuoteFilter(ctx context.Context, userID, conve
 				quoted.ContentType = constant.MsgRevokeNotification
 				quoted.Content = stored.Content
 				hide = false
+				changed = true
 			case stored.Status == constant.MsgDeleted || stored.Status == constant.MsgStatusHasDeleted:
 			case stored.ContentType == 0 && stored.Content == "":
 				// The storage layer answers a missing message with a placeholder.
 			default:
 				// The quoted message is still visible.
-				return nil
+				hide = false
 			}
 		}
 	}
 	if hide {
 		quoted.Content = emptyQuoteContent
+		changed = true
 	}
-	data, err := json.Marshal(&content)
+	if !changed {
+		return nil
+	}
+	data, err := json.Marshal(content)
 	if err != nil {
 		return errs.WrapMsg(err, "quote message content could not be rewritten")
 	}
 	msg.Msg.Content = string(data)
 	return nil
+}
+
+// cachedQuotedMessages returns the lookup already performed for seq.
+func cachedQuotedMessages(cache map[int64][]*model.MsgInfoModel, seq int64) ([]*model.MsgInfoModel, bool) {
+	if cache == nil {
+		return nil, false
+	}
+	msgs, ok := cache[seq]
+	return msgs, ok
 }
 
 // quotedMessageOf returns the stored message of seq, or nil when the lookup
@@ -156,4 +216,32 @@ func quotedMessageOf(msgs []*model.MsgInfoModel, seq int64) *model.MsgDataModel 
 		}
 	}
 	return nil
+}
+
+// filterQuote is the quote handler of the main read paths.
+//
+// It never fails the read it belongs to, and it never leaves the embedded
+// original content of an unreadable quoted message in place: a quote whose
+// content cannot be parsed is blanked as a whole, and a quote whose quoted
+// message cannot be read keeps its own text but loses the embedded copy.
+func (db *commonMsgDatabase) filterQuote(ctx context.Context, cache map[int64][]*model.MsgInfoModel, userID, conversationID string, msg *model.MsgInfoModel) {
+	content, err := parseQuote(msg)
+	if err != nil {
+		log.ZError(ctx, "filterQuote parseQuote", err, "conversationID", conversationID, "seq", msg.Msg.Seq)
+		msg.Msg.Content = blankQuoteMessage
+		return
+	}
+	if content == nil {
+		return
+	}
+	if err := db.rewriteQuote(ctx, cache, userID, conversationID, msg, content); err != nil {
+		log.ZError(ctx, "filterQuote rewriteQuote", err, "conversationID", conversationID, "seq", msg.Msg.Seq)
+		content.QuoteMessage.Content = emptyQuoteContent
+		data, marshalErr := json.Marshal(content)
+		if marshalErr != nil {
+			msg.Msg.Content = blankQuoteMessage
+			return
+		}
+		msg.Msg.Content = string(data)
+	}
 }

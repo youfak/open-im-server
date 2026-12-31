@@ -16,7 +16,6 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 
 	"github.com/openimsdk/tools/mq"
@@ -270,90 +269,10 @@ func (db *commonMsgDatabase) handlerDBMsg(ctx context.Context, cache map[int64][
 	if msg.IsRead {
 		msg.Msg.IsRead = true
 	}
-	if msg.Msg.ContentType != constant.Quote {
-		return
-	}
-	if msg.Msg.Content == "" {
-		return
-	}
-	type MsgData struct {
-		SendID           string                 `json:"sendID"`
-		RecvID           string                 `json:"recvID"`
-		GroupID          string                 `json:"groupID"`
-		ClientMsgID      string                 `json:"clientMsgID"`
-		ServerMsgID      string                 `json:"serverMsgID"`
-		SenderPlatformID int32                  `json:"senderPlatformID"`
-		SenderNickname   string                 `json:"senderNickname"`
-		SenderFaceURL    string                 `json:"senderFaceURL"`
-		SessionType      int32                  `json:"sessionType"`
-		MsgFrom          int32                  `json:"msgFrom"`
-		ContentType      int32                  `json:"contentType"`
-		Content          string                 `json:"content"`
-		Seq              int64                  `json:"seq"`
-		SendTime         int64                  `json:"sendTime"`
-		CreateTime       int64                  `json:"createTime"`
-		Status           int32                  `json:"status"`
-		IsRead           bool                   `json:"isRead"`
-		Options          map[string]bool        `json:"options,omitempty"`
-		OfflinePushInfo  *sdkws.OfflinePushInfo `json:"offlinePushInfo"`
-		AtUserIDList     []string               `json:"atUserIDList"`
-		AttachedInfo     string                 `json:"attachedInfo"`
-		Ex               string                 `json:"ex"`
-		KeyVersion       int32                  `json:"keyVersion"`
-		DstUserIDs       []string               `json:"dstUserIDs"`
-	}
-	var quoteMsg struct {
-		Text              string          `json:"text,omitempty"`
-		QuoteMessage      *MsgData        `json:"quoteMessage,omitempty"`
-		MessageEntityList json.RawMessage `json:"messageEntityList,omitempty"`
-	}
-	if err := json.Unmarshal([]byte(msg.Msg.Content), &quoteMsg); err != nil {
-		log.ZError(ctx, "json.Unmarshal", err)
-		return
-	}
-	if quoteMsg.QuoteMessage == nil {
-		return
-	}
-	if quoteMsg.QuoteMessage.Content == "e30=" {
-		quoteMsg.QuoteMessage.Content = "{}"
-		data, err := json.Marshal(&quoteMsg)
-		if err != nil {
-			return
-		}
-		msg.Msg.Content = string(data)
-	}
-	if quoteMsg.QuoteMessage.Seq <= 0 && quoteMsg.QuoteMessage.ContentType == constant.MsgRevokeNotification {
-		return
-	}
-	var msgs []*model.MsgInfoModel
-	if v, ok := cache[quoteMsg.QuoteMessage.Seq]; ok {
-		msgs = v
-	} else {
-		if quoteMsg.QuoteMessage.Seq > 0 {
-			ms, err := db.msgDocDatabase.GetMsgBySeqIndexIn1Doc(ctx, userID, db.msgTable.GetDocID(conversationID, quoteMsg.QuoteMessage.Seq), []int64{quoteMsg.QuoteMessage.Seq})
-			if err != nil {
-				log.ZError(ctx, "GetMsgBySeqIndexIn1Doc", err, "conversationID", conversationID, "seq", quoteMsg.QuoteMessage.Seq)
-				return
-			}
-			msgs = ms
-			cache[quoteMsg.QuoteMessage.Seq] = ms
-		}
-	}
-	if len(msgs) != 0 && msgs[0].Msg.ContentType != constant.MsgRevokeNotification {
-		return
-	}
-	quoteMsg.QuoteMessage.ContentType = constant.MsgRevokeNotification
-	if len(msgs) > 0 {
-		quoteMsg.QuoteMessage.Content = msgs[0].Msg.Content
-	} else {
-		quoteMsg.QuoteMessage.Content = "{}"
-	}
-	data, err := json.Marshal(&quoteMsg)
-	if err != nil {
-		log.ZError(ctx, "json.Marshal", err)
-		return
-	}
-	msg.Msg.Content = string(data)
+	// The quote handler of the main read paths is fail closed: it never
+	// leaves the embedded original content of an unreadable quoted message
+	// in place, and it never fails the read it belongs to.
+	db.filterQuote(ctx, cache, userID, conversationID, msg)
 }
 
 func (db *commonMsgDatabase) findMsgInfoBySeq(ctx context.Context, userID, docID string, conversationID string, seqs []int64) (totalMsgs []*model.MsgInfoModel, err error) {
