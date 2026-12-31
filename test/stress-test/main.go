@@ -16,6 +16,7 @@ import (
 
 	"github.com/openimsdk/open-im-server/v3/pkg/apistruct"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
+	"github.com/openimsdk/open-im-server/v3/pkg/common/logsafe"
 	"github.com/openimsdk/protocol/auth"
 	"github.com/openimsdk/protocol/constant"
 	"github.com/openimsdk/protocol/group"
@@ -246,7 +247,12 @@ func (st *StressTest) SendMsg(ctx context.Context, userID string) error {
 
 	_, err := st.PostRequest(ctx, ApiAddress+SendMsg, &req)
 	if err != nil {
-		log.ZError(ctx, "Failed to send message", err, "userID", userID, "req", &req)
+		log.ZError(ctx, "Failed to send message", err, logsafe.Join(
+			[]any{"userID", userID, "sendID", req.SendID, "recvID", req.RecvID, "groupID", req.GroupID, "contentType", req.ContentType, "sessionType", req.SessionType},
+			logsafe.ValueBytesFields("contentBytes", req.Content),
+			logsafe.ValueBytesFields("offlinePushInfoBytes", req.OfflinePushInfo),
+			logsafe.SecretFields("ex", req.Ex),
+		)...)
 		return err
 	}
 

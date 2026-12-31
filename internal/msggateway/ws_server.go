@@ -19,6 +19,7 @@ import (
 	"github.com/openimsdk/tools/mcontext"
 
 	"github.com/go-playground/validator/v10"
+	"github.com/openimsdk/open-im-server/v3/pkg/common/logsafe"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/prommetrics"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/servererrs"
 	"github.com/openimsdk/protocol/constant"
@@ -533,7 +534,7 @@ func (ws *WsServer) wsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	log.ZDebug(connContext, "new conn", "token", connContext.GetToken())
+	log.ZDebug(connContext, "new conn", logsafe.SecretFields("token", connContext.GetToken())...)
 
 	var pingInterval time.Duration
 	if connContext.GetPlatformID() == constant.WebPlatformID {

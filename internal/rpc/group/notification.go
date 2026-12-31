@@ -27,6 +27,7 @@ import (
 
 	"github.com/openimsdk/open-im-server/v3/pkg/authverify"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/convert"
+	"github.com/openimsdk/open-im-server/v3/pkg/common/logsafe"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/servererrs"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/storage/controller"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/storage/database"
@@ -459,7 +460,7 @@ func (g *NotificationSender) GroupApplicationAcceptedNotification(ctx context.Co
 	}()
 	request, err := g.getGroupRequest(ctx, req.GroupID, req.FromUserID)
 	if err != nil {
-		log.ZError(ctx, "GroupApplicationAcceptedNotification getGroupRequest", err, "req", req)
+		log.ZError(ctx, "GroupApplicationAcceptedNotification getGroupRequest", err, logsafe.GroupApplicationResponseReqFields(req)...)
 		return
 	}
 	var group *sdkws.GroupInfo
@@ -503,7 +504,7 @@ func (g *NotificationSender) GroupApplicationRejectedNotification(ctx context.Co
 	}()
 	request, err := g.getGroupRequest(ctx, req.GroupID, req.FromUserID)
 	if err != nil {
-		log.ZError(ctx, "GroupApplicationAcceptedNotification getGroupRequest", err, "req", req)
+		log.ZError(ctx, "GroupApplicationAcceptedNotification getGroupRequest", err, logsafe.GroupApplicationResponseReqFields(req)...)
 		return
 	}
 	var group *sdkws.GroupInfo

@@ -6,6 +6,7 @@ import (
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/openimsdk/open-im-server/v3/pkg/authverify"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
+	"github.com/openimsdk/open-im-server/v3/pkg/common/logsafe"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/storage/cache"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/storage/cache/cachekey"
 	"github.com/openimsdk/protocol/constant"
@@ -108,7 +109,7 @@ func (a *authDatabase) CreateToken(ctx context.Context, userID string, platformI
 				if err != nil {
 					return "", err
 				}
-				log.ZDebug(ctx, "kicked token in create token", "token", k)
+				log.ZDebug(ctx, "kicked token in create token", logsafe.SecretFields("token", k)...)
 			}
 		}
 	}

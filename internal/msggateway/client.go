@@ -23,6 +23,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/openimsdk/open-im-server/v3/pkg/common/logsafe"
 	"github.com/openimsdk/open-im-server/v3/pkg/msgprocessor"
 	"github.com/openimsdk/protocol/constant"
 	"github.com/openimsdk/protocol/sdkws"
@@ -173,7 +174,16 @@ func (c *Client) handleMessage(message []byte) error {
 		[]string{binaryReq.OperationID, binaryReq.SendID, constant.PlatformIDToName(c.PlatformID), c.ctx.GetConnID()},
 	)
 
-	log.ZDebug(ctx, "gateway req message", "req", binaryReq.String())
+	log.ZDebug(ctx, "gateway req message", logsafe.Join(
+		[]any{
+			"reqIdentifier", binaryReq.ReqIdentifier,
+			"sendID", binaryReq.SendID,
+			"operationID", binaryReq.OperationID,
+			"msgIncr", binaryReq.MsgIncr,
+		},
+		logsafe.BytesLenFields("dataBytes", binaryReq.Data),
+		logsafe.SecretFields("token", binaryReq.Token),
+	)...)
 
 	var (
 		resp       []byte
@@ -269,7 +279,7 @@ func (c *Client) PushMessage(ctx context.Context, msgData *sdkws.MsgData) error 
 	} else {
 		msg.Msgs = m
 	}
-	log.ZDebug(ctx, "PushMessage", "msg", &msg)
+	log.ZDebug(ctx, "PushMessage", logsafe.PushMessagesFields(&msg)...)
 	data, err := proto.Marshal(&msg)
 	if err != nil {
 		return err
