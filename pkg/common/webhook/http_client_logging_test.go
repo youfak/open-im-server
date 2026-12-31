@@ -144,3 +144,73 @@ func TestWebhookLogFields_NonObjectResponseHasNoKeys(t *testing.T) {
 	requireLogField(t, fields, "responseBytes", len(responseBody))
 	requireLogField(t, fields, "responseKeys", []string{})
 }
+
+func TestWebhookQueryLogFields_RequestOmitsQueryAndBodySecrets(t *testing.T) {
+	req := loggingTestRequest{
+		CallbackCommand: "callbackAfterSendSingleMsgCommand",
+		Content:         "SENTINEL-QUERY-REQUEST-SECRET",
+		Ex:              "SENTINEL-QUERY-REQUEST-EX",
+	}
+	fullURL := "http://127.0.0.1:8080/callback?key=SENTINEL-QUERY-VALUE-SECRET"
+
+	fields := webhookQueryLogFields(fullURL, req.CallbackCommand, req, 5, nil)
+	rendered := fmt.Sprint(fields)
+
+	for _, sentinel := range []string{
+		"SENTINEL-QUERY-REQUEST-SECRET",
+		"SENTINEL-QUERY-REQUEST-EX",
+		"SENTINEL-QUERY-VALUE-SECRET",
+	} {
+		if strings.Contains(rendered, sentinel) {
+			t.Fatalf("postWithQuery request log fields leaked sentinel %q: %s", sentinel, rendered)
+		}
+	}
+	for _, unexpected := range []string{"responseBytes", "responseKeys"} {
+		if strings.Contains(rendered, unexpected) {
+			t.Fatalf("postWithQuery request-only log fields unexpectedly contain %q: %s", unexpected, rendered)
+		}
+	}
+
+	requireLogField(t, fields, "url", "http://127.0.0.1:8080/callback")
+	requireLogField(t, fields, "command", "callbackAfterSendSingleMsgCommand")
+	requireLogField(t, fields, "requestBytes", requestBodyLen(t, req))
+	requireLogField(t, fields, "config", 5)
+	requireLogField(t, fields, "queryKeys", []string{"key"})
+	requireLogField(t, fields, "queryCount", 1)
+}
+
+func TestWebhookQueryLogFields_ResponseOmitsQueryAndBodySecrets(t *testing.T) {
+	req := loggingTestRequest{
+		CallbackCommand: "callbackAfterMsgSaveDBCommand",
+		Content:         "SENTINEL-QUERY-REQUEST-SECRET",
+	}
+	responseBody := []byte(`{"callbackCommand":"callbackAfterMsgSaveDBCommand","content":"SENTINEL-QUERY-RESPONSE-SECRET","actionCode":0,"errCode":0}`)
+	fullURL := "http://127.0.0.1:8080/callback?key=SENTINEL-QUERY-VALUE-SECRET&sendID=SENTINEL-QUERY-VALUE-SECRET"
+
+	fields := webhookQueryLogFields(fullURL, req.CallbackCommand, req, 5, responseBody)
+	rendered := fmt.Sprint(fields)
+
+	for _, sentinel := range []string{
+		"SENTINEL-QUERY-REQUEST-SECRET",
+		"SENTINEL-QUERY-RESPONSE-SECRET",
+		"SENTINEL-QUERY-VALUE-SECRET",
+	} {
+		if strings.Contains(rendered, sentinel) {
+			t.Fatalf("postWithQuery log fields leaked sentinel %q: %s", sentinel, rendered)
+		}
+	}
+
+	requireLogField(t, fields, "url", "http://127.0.0.1:8080/callback")
+	requireLogField(t, fields, "command", "callbackAfterMsgSaveDBCommand")
+	requireLogField(t, fields, "requestBytes", requestBodyLen(t, req))
+	requireLogField(t, fields, "config", 5)
+	requireLogField(t, fields, "responseBytes", len(responseBody))
+	requireLogField(t, fields, "responseKeys", []string{
+		"actionCode",
+		"callbackCommand",
+		"content",
+		"errCode",
+	})
+	requireLogField(t, fields, "queryKeys", []string{"key", "sendID"})
+	requireLogField(t, fields, "queryCount", 2)
+}

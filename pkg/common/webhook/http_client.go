@@ -147,6 +147,30 @@ func webhookResponseTopLevelKeys(body []byte) []string {
 	return keys
 }
 
+// webhookQueryLogFields builds the non-sensitive metadata logged for a
+// postWithQuery call. It reuses webhookLogFields and additionally records the
+// sorted query parameter names and the parameter count. Query values and the
+// URL query string are never logged: query parameters can carry message
+// identifiers or key material (for example the base64 encoded key payload),
+// so only the URL without its query and the query key names are recorded.
+func webhookQueryLogFields(fullURL, command string, input any, timeout int, responseBody []byte) []any {
+	logURL := ""
+	queryKeys := []string{}
+	if parsed, err := url.Parse(fullURL); err == nil {
+		query := parsed.Query()
+		queryKeys = make([]string, 0, len(query))
+		for key := range query {
+			queryKeys = append(queryKeys, key)
+		}
+		sort.Strings(queryKeys)
+		parsed.RawQuery = ""
+		parsed.ForceQuery = false
+		logURL = parsed.String()
+	}
+	fields := webhookLogFields(logURL, command, input, timeout, responseBody)
+	return append(fields, "queryKeys", queryKeys, "queryCount", len(queryKeys))
+}
+
 func (c *Client) postWithQuery(ctx context.Context, command string, input interface{}, output callbackstruct.CallbackResp, timeout int, queryParams map[string]string) error {
 	ctx = mcontext.WithMustInfoCtx([]string{mcontext.GetOperationID(ctx), mcontext.GetOpUserID(ctx), mcontext.GetOpUserPlatform(ctx), mcontext.GetConnID(ctx)})
 	fullURL := c.url + "/" + command
@@ -167,7 +191,7 @@ func (c *Client) postWithQuery(ctx context.Context, command string, input interf
 	parsedURL.RawQuery = query.Encode()
 
 	fullURL = parsedURL.String()
-	log.ZInfo(ctx, "webhook", "url", fullURL, "input", input, "config", timeout)
+	log.ZInfo(ctx, "webhook", webhookQueryLogFields(fullURL, command, input, timeout, nil)...)
 
 	b, err := c.client.Post(ctx, fullURL, map[string]string{constant.OperationID: operationID}, input, timeout)
 	if err != nil {
@@ -181,6 +205,6 @@ func (c *Client) postWithQuery(ctx context.Context, command string, input interf
 		return err
 	}
 
-	log.ZInfo(ctx, "webhook success", "url", fullURL, "input", input, "response", string(b))
+	log.ZInfo(ctx, "webhook success", webhookQueryLogFields(fullURL, command, input, timeout, b)...)
 	return nil
 }
