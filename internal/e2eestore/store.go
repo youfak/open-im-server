@@ -192,6 +192,13 @@ type DirectoryEntry struct {
 	KeyVersion            int64
 	SignatureInputVersion string
 	TenantID              string
+
+	// IssuedAt and OperationID are the two header fields of the signed input
+	// that the publisher chose. They are stored and returned unchanged so a
+	// reader can rebuild the signed bytes and verify the entry without
+	// trusting the server (docs/protocol/device-signature-inputs.md).
+	IssuedAt    int64
+	OperationID string
 }
 
 // KeyPackage is one uploaded piece of public key material of a device
@@ -221,6 +228,12 @@ type KeyPackage struct {
 	SignatureAlgorithm    int32
 	SignatureInputVersion string
 	TenantID              string
+
+	// UploadOperationID is the operation identifier of the upload request
+	// that produced Signature. It is part of the signed header, so a device
+	// that fetches this package can rebuild the signed bytes and verify it.
+	// It is never the operation of the fetch that claimed the package.
+	UploadOperationID string
 
 	UploadedAt int64
 

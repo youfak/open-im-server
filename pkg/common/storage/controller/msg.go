@@ -621,6 +621,7 @@ func (db *commonMsgDatabase) handlerDeleteAndRevoked(ctx context.Context, userID
 		msg.Msg.IsRead = msg.IsRead
 		if datautil.Contain(userID, msg.DelList...) {
 			msg.Msg.Content = ""
+			msg.Msg.E2EEEnvelope = nil
 			msg.Msg.Status = constant.MsgDeleted
 		}
 		if _, err := applyRevoke(msg); err != nil {
@@ -644,6 +645,7 @@ func applyRevoke(msg *model.MsgInfoModel) (bool, error) {
 	}
 	msg.Msg.ContentType = constant.MsgRevokeNotification
 	msg.Msg.Content = ""
+	msg.Msg.E2EEEnvelope = nil
 	revokeContent := sdkws.MessageRevokedContent{
 		RevokerID:                   msg.Revoke.UserID,
 		RevokerRole:                 msg.Revoke.Role,
@@ -687,7 +689,11 @@ func searchedMsgData(msg *model.MsgInfoModel) (*pbmsg.SearchedMsgData, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &pbmsg.SearchedMsgData{MsgData: convert.MsgDB2Pb(msg.Msg), IsRevoked: revoked}, nil
+	converted, err := convert.MsgDB2Pb(msg.Msg)
+	if err != nil {
+		return nil, err
+	}
+	return &pbmsg.SearchedMsgData{MsgData: converted, IsRevoked: revoked}, nil
 }
 
 // msgDataFromDoc converts the message at index of a message document. The
@@ -704,7 +710,7 @@ func msgDataFromDoc(doc *model.MsgDocModel, index int64) (*sdkws.MsgData, error)
 	if _, err := applyRevoke(info); err != nil {
 		return nil, err
 	}
-	return convert.MsgDB2Pb(info.Msg), nil
+	return convert.MsgDB2Pb(info.Msg)
 }
 
 func (db *commonMsgDatabase) handlerQuote(ctx context.Context, userID, conversationID string, msgs []*model.MsgInfoModel) {
@@ -731,7 +737,11 @@ func (db *commonMsgDatabase) GetMessageBySeqs(ctx context.Context, conversationI
 	res := make([]*sdkws.MsgData, 0, len(seqs))
 	for _, seq := range seqs {
 		if v, ok := seqMsgs[seq]; ok {
-			res = append(res, convert.MsgDB2Pb(v.Msg))
+			converted, err := convert.MsgDB2Pb(v.Msg)
+			if err != nil {
+				return nil, err
+			}
+			res = append(res, converted)
 		} else {
 			res = append(res, &sdkws.MsgData{Seq: seq, Status: constant.MsgStatusHasDeleted})
 		}
@@ -797,7 +807,11 @@ func (db *commonMsgDatabase) GetLastMessage(ctx context.Context, conversationIDs
 		tmp := []*model.MsgInfoModel{msg}
 		db.handlerDeleteAndRevoked(ctx, userID, tmp)
 		db.handlerQuote(ctx, userID, conversationID, tmp)
-		res[conversationID] = convert.MsgDB2Pb(msg.Msg)
+		converted, err := convert.MsgDB2Pb(msg.Msg)
+		if err != nil {
+			return nil, err
+		}
+		res[conversationID] = converted
 	}
 	return res, nil
 }

@@ -1308,7 +1308,10 @@ func (m *MsgMgo) FindSeqs(ctx context.Context, conversationID string, seqs []int
 				return nil, err
 			}
 			if msgSendTime <= 0 {
-				break
+				// DEC-81 B14: one sequence that cannot be backfilled must not
+				// abort the remaining abnormal sequences. It keeps an empty
+				// send time and is still reported below as a deleted message.
+				continue
 			}
 			sendTime[seq] = msgSendTime
 			lastSeq = msgSeq

@@ -125,7 +125,13 @@ func quoteConversationID(msg *model.MsgInfoModel) string {
 	if msg == nil || msg.Msg == nil {
 		return ""
 	}
-	return msgprocessor.GetConversationIDByMsg(convert.MsgDB2Pb(msg.Msg))
+	converted, err := convert.MsgDB2Pb(msg.Msg)
+	if err != nil {
+		// A stored message whose envelope cannot be read has no usable
+		// conversation, and an unknown conversation is never embedded.
+		return ""
+	}
+	return msgprocessor.GetConversationIDByMsg(converted)
 }
 
 // parseQuote returns the parsed content of a quote message, or nil when the

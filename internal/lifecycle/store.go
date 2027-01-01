@@ -16,7 +16,10 @@ package lifecycle
 
 import "context"
 
-// Store is the authoritative deletion evidence of the server.
+// Store is the authoritative record of which messages the server keeps
+// invisible. It is not the independent deletion evidence a compaction needs
+// before it may reclaim records: no such evidence exists in this repository
+// yet.
 //
 // It holds no message body, no attachment secret and no key material. It is
 // append-only: an implementation must never rewrite or remove a tombstone
@@ -28,10 +31,20 @@ type Store interface {
 	// Rules:
 	//   - a malformed operation is refused and nothing is written;
 	//   - an operation identifier replayed with identical parameters returns
-	//     the original result and writes nothing;
+	//     the original result and writes nothing, but only when the version
+	//     of that operation is committed: an operation record alone is never
+	//     evidence that the deletion happened;
 	//   - an operation identifier replayed with different parameters is
 	//     refused with ErrOperationConflict;
 	//   - a delete version is never reused and never decreases;
+	//   - a version is allocated only when no earlier version is undecided,
+	//     and an undecided version freezes every later append with
+	//     ErrVersionUndecided until it is authoritatively voided;
+	//   - an operation whose version cannot be committed returns
+	//     ErrOperationPending: it stays recorded as a pending intent, it is
+	//     never dropped silently and it is never reported as completed;
+	//   - a ledger whose committed watermark is unknown returns
+	//     ErrWatermarkUnknown instead of guessing continuity;
 	//   - ScopeForMe is isolated to the actor and never carries an empty
 	//     VisibleTo.
 	//   - exactly one of Operation.Seqs and Operation.Range is set; a range
@@ -83,7 +96,11 @@ type Store interface {
 	//     to userID are returned; another account's private deletion is never
 	//     disclosed;
 	//   - a page never splits one version, so a caller never applies half of a
-	//     version; a version larger than the limit is still returned whole;
+	//     version because of the page limit; a version larger than the limit is
+	//     still returned whole. A version whose records were only partly written
+	//     can still be returned incomplete, because an append writes its records
+	//     one collection at a time and List does not filter on the committed
+	//     watermark;
 	//   - Page.Ranges carries the range records of the same versions and must
 	//     be applied together with Page.Tombstones;
 	//   - NeedsFullSnapshot is set when the cursor fell behind the retention
@@ -99,5 +116,12 @@ type Store interface {
 	// reuses a version and never drops an operation record, because dropping one
 	// would let a replayed operation write a second tombstone for the same
 	// deletion.
+	//
+	// The window may never move past the committed watermark plus one, so the
+	// records of a version whose outcome is still unknown are never reclaimed.
+	// The window moves before the records are reclaimed. In MemoryStore that is
+	// enough, because List holds the same lock; in MongoStore a reader that read
+	// the window before the move can still find the records gone, because List
+	// reads the window and the records in separate round trips.
 	Compact(ctx context.Context, keepFromVersion int64) (int, error)
 }

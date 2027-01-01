@@ -34,7 +34,7 @@ spec:
                 });
                 print(\"User created successfully: \");
                 print(\"Username: ${MONGO_OPENIM_USERNAME}\");
-                print(\"Password: ${MONGO_OPENIM_PASSWORD}\");
+                print(\"Password: redacted, read it from the configured MONGO_OPENIM_PASSWORD environment variable\");
                 print(\"Database: ${MONGO_INITDB_DATABASE}\");
               } else {
                 print(\"User already exists in database: ${MONGO_INITDB_DATABASE}, Username: ${MONGO_OPENIM_USERNAME}\");

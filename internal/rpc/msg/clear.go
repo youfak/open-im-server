@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/openimsdk/open-im-server/v3/internal/lifecycle"
 	"github.com/openimsdk/open-im-server/v3/pkg/authverify"
 	"github.com/openimsdk/protocol/msg"
 	"github.com/openimsdk/tools/log"
@@ -14,14 +15,27 @@ func (m *msgServer) DestructMsgs(ctx context.Context, req *msg.DestructMsgsReq) 
 	if err := authverify.CheckAdmin(ctx); err != nil {
 		return nil, err
 	}
-	docs, err := m.MsgDatabase.GetRandBeforeMsg(ctx, req.Timestamp, int(req.Limit))
+	// The gate runs before the first storage operation of this entry, so a
+	// refusal reads nothing and deletes nothing (DEC-81 B1, B2).
+	execReq := m.destructExecution(ctx)
+	decision, err := m.checkIrreversibleExecution(ctx, execReq)
 	if err != nil {
+		m.recordExecutionOutcome(ctx, execReq, decision, lifecycle.BusinessNotExecuted)
 		return nil, err
 	}
+	docs, err := m.MsgDatabase.GetRandBeforeMsg(ctx, req.Timestamp, int(req.Limit))
+	if err != nil {
+		// Only the read failed, so no irreversible call was made.
+		m.recordExecutionOutcome(ctx, execReq, decision, lifecycle.BusinessNotExecuted)
+		return nil, err
+	}
+	deleted := 0
 	for i, doc := range docs {
 		if err := m.MsgDatabase.DeleteDoc(ctx, doc.DocID); err != nil {
+			m.recordExecutionOutcome(ctx, execReq, decision, destructOutcome(deleted, err))
 			return nil, err
 		}
+		deleted++
 		log.ZDebug(ctx, "DestructMsgs delete doc", "index", i, "docID", doc.DocID)
 		index := strings.LastIndex(doc.DocID, ":")
 		if index < 0 {
@@ -45,10 +59,12 @@ func (m *msgServer) DestructMsgs(ctx context.Context, req *msg.DestructMsgsReq) 
 		}
 		minSeq++
 		if err := m.MsgDatabase.SetMinSeq(ctx, conversationID, minSeq); err != nil {
+			m.recordExecutionOutcome(ctx, execReq, decision, destructOutcome(deleted, err))
 			return nil, err
 		}
 		log.ZDebug(ctx, "DestructMsgs delete doc set min seq", "index", i, "docID", doc.DocID, "conversationID", conversationID, "setMinSeq", minSeq)
 	}
+	m.recordExecutionOutcome(ctx, execReq, decision, lifecycle.BusinessExecuted)
 	return &msg.DestructMsgsResp{Count: int32(len(docs))}, nil
 }
 

@@ -93,19 +93,42 @@ func (m *msgServer) DeleteMsgs(ctx context.Context, req *msg.DeleteMsgsReq) (*ms
 	// The server must decide the permission itself: hiding the control in a
 	// client is not a permission check, and a conversation record alone says
 	// nothing about who may remove the other party's messages.
-	if err := m.authorizeDelete(ctx, conv, req.UserID, scope, req.Seqs); err != nil {
+	authz, err := m.authorizeDelete(ctx, conv, req.UserID, scope, req.Seqs)
+	if err != nil {
 		return nil, err
 	}
 	// The deletion evidence must exist before anything is removed: a message
 	// without a tombstone can come back from an old snapshot, an old cache, an
 	// old push or a restored backup. A refusal here writes nothing at all.
-	if _, err := m.recordDeletion(ctx, req.ConversationID, req.UserID, scope, lifecycle.ReasonUserDeleted, req.Seqs, req.OperationID); err != nil {
+	operationID := req.OperationID
+	if operationID == "" {
+		// An old client has no stable identifier. The server allocates one so
+		// the deletion state stays idempotent and the execution stage can
+		// verify the very same identifier.
+		operationID = newOperationID()
+	}
+	tombstone, err := m.recordDeletion(ctx, req.ConversationID, req.UserID, scope, lifecycle.ReasonUserDeleted, req.Seqs, operationID)
+	if err != nil {
 		return nil, err
 	}
 	if isSyncOther {
-		if err := m.MsgDatabase.DeleteMsgsPhysicalBySeqs(ctx, req.ConversationID, req.Seqs); err != nil {
+		// The irreversible stage of a both-sides deletion is gated (DEC-81
+		// B2). The tombstone above is already persisted, so a refusal here
+		// leaves the message hidden and removes nothing from storage.
+		execReq := userPhysicalDeleteExecution(authz, operationID, tombstone)
+		decision, err := m.checkIrreversibleExecution(ctx, execReq)
+		if err != nil {
+			m.recordExecutionOutcome(ctx, execReq, decision, lifecycle.BusinessNotExecuted)
 			return nil, err
 		}
+		if err := m.MsgDatabase.DeleteMsgsPhysicalBySeqs(ctx, req.ConversationID, req.Seqs); err != nil {
+			// The server cannot prove that a failed call removed nothing, so
+			// the business result stays unknown instead of being recorded as
+			// a definite failure (DEC-81 B5).
+			m.recordExecutionOutcome(ctx, execReq, decision, lifecycle.BusinessOutcomeFromError(err))
+			return nil, err
+		}
+		m.recordExecutionOutcome(ctx, execReq, decision, lifecycle.BusinessExecuted)
 		tips := &sdkws.DeleteMsgsTips{UserID: req.UserID, ConversationID: req.ConversationID, Seqs: req.Seqs}
 		m.notificationSender.NotificationWithSessionType(ctx, req.UserID, m.conversationAndGetRecvID(conv, req.UserID),
 			constant.DeleteMsgsNotification, conv.ConversationType, tips)
@@ -121,28 +144,49 @@ func (m *msgServer) DeleteMsgs(ctx context.Context, req *msg.DeleteMsgsReq) (*ms
 	return &msg.DeleteMsgsResp{}, nil
 }
 
-// authorizeDelete refuses a deletion the caller is not allowed to make.
+// authorizeDelete refuses a deletion the caller is not allowed to make and
+// returns the resolved stage one decision of an allowed one.
 //
 // The decision is taken from the stored messages and the server resolved
 // group role, never from anything the client supplied. Anything the policy
-// cannot interpret is refused.
-func (m *msgServer) authorizeDelete(ctx context.Context, conv *conversation.Conversation, userID string, scope lifecycle.Scope, seqs []int64) error {
+// cannot interpret is refused. The resolved request and decision are returned
+// so the execution stage verifies the same decision instead of taking a
+// second, possibly different one.
+func (m *msgServer) authorizeDelete(ctx context.Context, conv *conversation.Conversation, userID string, scope lifecycle.Scope, seqs []int64) (deleteAuthorization, error) {
 	targets, err := m.deleteTargets(ctx, conv.ConversationID, userID, seqs)
 	if err != nil {
-		return err
+		return deleteAuthorization{}, err
 	}
 	kind := conversationKind(conv.ConversationType)
 	role := lifecycle.GroupRoleUnknown
 	if kind == lifecycle.ConversationGroup {
 		role = m.groupRole(ctx, conv.GroupID, userID)
 	}
-	decision := lifecycle.AuthorizeDelete(scope, userID, kind, role, targets)
+	action := lifecycle.ActionDeleteForEveryone
+	if scope == lifecycle.ScopeForMe {
+		action = lifecycle.ActionDeleteForMe
+	}
+	// The request is the same one lifecycle.AuthorizeDelete builds for the
+	// same inputs; it is built here so the audit record and the execution
+	// stage can see the resolved targets and reason.
+	authzReq := lifecycle.Request{
+		Action:              action,
+		Actor:               lifecycle.UserActor(userID),
+		Scope:               scope,
+		ConversationID:      conv.ConversationID,
+		ConversationKind:    kind,
+		GroupRole:           role,
+		Targets:             targets,
+		ParticipantVerified: true,
+		Reason:              lifecycle.ReasonUserDeleted,
+	}
+	decision := lifecycle.Authorize(authzReq)
 	if decision.Allowed {
-		return nil
+		return deleteAuthorization{Request: authzReq, Decision: decision}, nil
 	}
 	log.ZDebug(ctx, "DeleteMsgs refused", "conversationID", conv.ConversationID, "scope", scope,
 		"reason", decision.Reason, "seq", decision.DeniedSeq)
-	return servererrs.ErrNoPermission.WrapMsg("deletion is not allowed")
+	return deleteAuthorization{}, servererrs.ErrNoPermission.WrapMsg("deletion is not allowed")
 }
 
 // authorizeClear refuses a history clear the caller is not allowed to make.
@@ -249,10 +293,19 @@ func (m *msgServer) DeleteMsgPhysicalBySeq(ctx context.Context, req *msg.DeleteM
 	if err := authverify.CheckAdmin(ctx); err != nil {
 		return nil, err
 	}
-	err := m.MsgDatabase.DeleteMsgsPhysicalBySeqs(ctx, req.ConversationID, req.Seqs)
+	// The gate runs before the first storage operation of this entry, so a
+	// refusal writes nothing and deletes nothing (DEC-81 B1, B2).
+	execReq := m.adminPhysicalDeleteExecution(ctx, req.ConversationID, req.Seqs)
+	decision, err := m.checkIrreversibleExecution(ctx, execReq)
 	if err != nil {
+		m.recordExecutionOutcome(ctx, execReq, decision, lifecycle.BusinessNotExecuted)
 		return nil, err
 	}
+	if err := m.MsgDatabase.DeleteMsgsPhysicalBySeqs(ctx, req.ConversationID, req.Seqs); err != nil {
+		m.recordExecutionOutcome(ctx, execReq, decision, lifecycle.BusinessOutcomeFromError(err))
+		return nil, err
+	}
+	m.recordExecutionOutcome(ctx, execReq, decision, lifecycle.BusinessExecuted)
 	return &msg.DeleteMsgPhysicalBySeqResp{}, nil
 }
 
@@ -260,6 +313,8 @@ func (m *msgServer) DeleteMsgPhysical(ctx context.Context, req *msg.DeleteMsgPhy
 	if err := authverify.CheckAdmin(ctx); err != nil {
 		return nil, err
 	}
+	// The only storage effect of this entry is DestructMsgs, which is gated
+	// before its first storage operation, so this entry inherits the gate.
 	remainTime := timeutil.GetCurrentTimestampBySecond() - req.Timestamp
 	if _, err := m.DestructMsgs(ctx, &msg.DestructMsgsReq{Timestamp: remainTime, Limit: 9999}); err != nil {
 		return nil, err

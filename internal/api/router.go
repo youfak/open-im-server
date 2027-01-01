@@ -23,6 +23,7 @@ import (
 	pbAuth "github.com/openimsdk/protocol/auth"
 	"github.com/openimsdk/protocol/constant"
 	"github.com/openimsdk/protocol/conversation"
+	pbdevice "github.com/openimsdk/protocol/device"
 	"github.com/openimsdk/protocol/group"
 	"github.com/openimsdk/protocol/msg"
 	"github.com/openimsdk/protocol/relation"
@@ -87,6 +88,10 @@ func newGinRouter(ctx context.Context, client discovery.SvcDiscoveryRegistry, cf
 		return nil, err
 	}
 	msgConn, err := client.GetConn(ctx, cfg.Discovery.RpcService.Msg)
+	if err != nil {
+		return nil, err
+	}
+	e2eeConn, err := client.GetConn(ctx, cfg.Discovery.RpcService.E2EE)
 	if err != nil {
 		return nil, err
 	}
@@ -182,6 +187,25 @@ func newGinRouter(ctx context.Context, client discovery.SvcDiscoveryRegistry, cf
 		friendRouterGroup.POST("/get_incremental_friends", f.GetIncrementalFriends)
 		friendRouterGroup.POST("/get_full_friend_user_ids", f.GetFullFriendUserIDs)
 		friendRouterGroup.POST("/get_self_unhandled_apply_count", f.GetSelfUnhandledApplyCount)
+	}
+
+	// device routing group
+	{
+		d := NewDeviceApi(pbdevice.NewDeviceServiceClient(e2eeConn))
+		deviceRouterGroup := r.Group("/device")
+		deviceRouterGroup.POST("/register_device", d.RegisterDevice)
+		deviceRouterGroup.POST("/authorize_device", d.AuthorizeDevice)
+		deviceRouterGroup.POST("/revoke_device", d.RevokeDevice)
+		deviceRouterGroup.POST("/get_device", d.GetDevice)
+		deviceRouterGroup.POST("/list_devices", d.ListDevices)
+		deviceRouterGroup.POST("/publish_directory_entry", d.PublishDirectoryEntry)
+		deviceRouterGroup.POST("/get_directory_entries", d.GetDirectoryEntries)
+		deviceRouterGroup.POST("/upload_key_packages", d.UploadKeyPackages)
+		deviceRouterGroup.POST("/fetch_key_package", d.FetchKeyPackage)
+		deviceRouterGroup.POST("/rotate_device_keys", d.RotateDeviceKeys)
+		deviceRouterGroup.POST("/rename_device", d.RenameDevice)
+		deviceRouterGroup.POST("/list_device_login_records", d.ListDeviceLoginRecords)
+		deviceRouterGroup.POST("/get_device_policy", d.GetDevicePolicy)
 	}
 
 	g := NewGroupApi(group.NewGroupClient(groupConn))

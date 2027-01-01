@@ -257,10 +257,10 @@ func (c *Client) replyMessage(ctx context.Context, binaryReq *Req, err error, re
 		Data:          resp,
 	}
 	t := time.Now()
-	log.ZDebug(ctx, "gateway reply message", "resp", mReply.String())
+	log.ZDebug(ctx, "gateway reply message", "reqIdentifier", binaryReq.ReqIdentifier, "msgIncr", binaryReq.MsgIncr, "operationID", binaryReq.OperationID, "errCode", errResp.ErrCode, "dataBytes", len(resp)) // never log the reply payload: it carries message content and ciphertext (DEC-81 B4)
 	err = c.writeBinaryMsg(mReply)
 	if err != nil {
-		log.ZWarn(ctx, "wireBinaryMsg replyMessage", err, "resp", mReply.String())
+		log.ZWarn(ctx, "wireBinaryMsg replyMessage", err, "reqIdentifier", binaryReq.ReqIdentifier, "msgIncr", binaryReq.MsgIncr, "operationID", binaryReq.OperationID, "errCode", errResp.ErrCode, "dataBytes", len(resp)) // never log the reply payload: it carries message content and ciphertext (DEC-81 B4)
 	}
 	log.ZDebug(ctx, "wireBinaryMsg end", "time cost", time.Since(t))
 

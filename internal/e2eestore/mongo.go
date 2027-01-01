@@ -128,6 +128,8 @@ type directoryEntryDoc struct {
 	KeyVersion            int64  `bson:"key_version"`
 	SignatureInputVersion string `bson:"signature_input_version"`
 	TenantID              string `bson:"tenant_id"`
+	IssuedAt              int64  `bson:"issued_at"`
+	OperationID           string `bson:"operation_id"`
 }
 
 type tokenBindingDoc struct {
@@ -164,6 +166,7 @@ type keyPackageDoc struct {
 	SignatureAlgorithm    int32  `bson:"signature_algorithm"`
 	SignatureInputVersion string `bson:"signature_input_version"`
 	TenantID              string `bson:"tenant_id"`
+	UploadOperationID     string `bson:"upload_operation_id"`
 	UploadedAt            int64  `bson:"uploaded_at"`
 	ClaimedByOperationID  string `bson:"claimed_by_operation_id"`
 	ClaimedByUserID       string `bson:"claimed_by_user_id"`
@@ -509,6 +512,8 @@ func directoryToDoc(e *DirectoryEntry) directoryEntryDoc {
 		KeyVersion:            e.KeyVersion,
 		SignatureInputVersion: e.SignatureInputVersion,
 		TenantID:              e.TenantID,
+		IssuedAt:              e.IssuedAt,
+		OperationID:           e.OperationID,
 	}
 }
 
@@ -529,6 +534,8 @@ func docToDirectory(e *directoryEntryDoc) *DirectoryEntry {
 		KeyVersion:            e.KeyVersion,
 		SignatureInputVersion: e.SignatureInputVersion,
 		TenantID:              e.TenantID,
+		IssuedAt:              e.IssuedAt,
+		OperationID:           e.OperationID,
 	}
 }
 
@@ -594,6 +601,7 @@ func keyPackageToDoc(p *KeyPackage) keyPackageDoc {
 		SignatureAlgorithm:    p.SignatureAlgorithm,
 		SignatureInputVersion: p.SignatureInputVersion,
 		TenantID:              p.TenantID,
+		UploadOperationID:     p.UploadOperationID,
 		UploadedAt:            p.UploadedAt,
 		ClaimedByOperationID:  p.ClaimedByOperationID,
 		ClaimedByUserID:       p.ClaimedByUserID,
@@ -618,6 +626,7 @@ func docToKeyPackage(d *keyPackageDoc) *KeyPackage {
 		SignatureAlgorithm:    d.SignatureAlgorithm,
 		SignatureInputVersion: d.SignatureInputVersion,
 		TenantID:              d.TenantID,
+		UploadOperationID:     d.UploadOperationID,
 		UploadedAt:            d.UploadedAt,
 		ClaimedByOperationID:  d.ClaimedByOperationID,
 		ClaimedByUserID:       d.ClaimedByUserID,

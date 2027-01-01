@@ -79,6 +79,11 @@ temporaryGuestAllowed: false
 # Life of a single-use authorization challenge, in milliseconds.
 challengeTTLMs: 300000
 
+# Longest lifetime a published directory entry may declare, in milliseconds. An
+# entry that would outlive it, or that never expires, is refused. 0 means "use
+# the built-in default", not "unlimited".
+maxDirectoryEntryTTLMs: 2592000000
+
 # Key package inventory (AGENTS.md section 36). A reached limit is refused,
 # never resolved by silently dropping stored material. 0 means "use the
 # built-in default", not "unlimited".

@@ -83,9 +83,20 @@ func (m *msgServer) sendMsgGroupChat(ctx context.Context, req *pbmsg.SendMsgReq,
 	if err := m.webhookBeforeMsgModify(ctx, &m.config.WebhooksConfig.BeforeMsgModify, req, before); err != nil {
 		return nil, err
 	}
-	err = m.MsgDatabase.MsgToMQ(ctx, conversationutil.GenConversationUniqueKeyForGroup(req.MsgData.GroupID), req.MsgData)
+	delivered, err := m.deliverGroupMessage(ctx, req.MsgData)
 	if err != nil {
 		return nil, err
+	}
+	if !delivered {
+		// This control message reached the queue already: the sender lost the
+		// answer, not the message. Answer with a success and do not deliver it
+		// a second time. Nothing was sent, so no after-send webhook runs.
+		resp = &pbmsg.SendMsgResp{
+			ServerMsgID: req.MsgData.ServerMsgID,
+			ClientMsgID: req.MsgData.ClientMsgID,
+			SendTime:    req.MsgData.SendTime,
+		}
+		return resp, nil
 	}
 	if req.MsgData.ContentType == constant.AtText {
 		go m.setConversationAtInfo(ctx, req.MsgData)

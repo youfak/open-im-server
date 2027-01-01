@@ -74,6 +74,14 @@ type MsgDataModel struct {
 	AtUserIDList     []string          `bson:"at_user_id_list"`
 	AttachedInfo     string            `bson:"attached_info"`
 	Ex               string            `bson:"ex"`
+	// E2EEEnvelope is the serialized openim.e2ee.EncryptedEnvelope of an
+	// end-to-end encrypted message, exactly as the sender produced it.
+	//
+	// The server never reads it and never logs it: it stores the bytes and
+	// returns them unchanged, so an encrypted message stays readable through
+	// every read path. A path that removes the message body (a deletion or a
+	// revocation) must remove this field as well.
+	E2EEEnvelope     []byte            `bson:"e2ee_envelope,omitempty"`
 }
 
 type MsgInfoModel struct {
@@ -132,8 +140,22 @@ func (*MsgDocModel) GetMsgIndex(seq int64) int64 {
 	return (seq - 1) % singleGocMsgNum
 }
 
+// GetLimitForSingleDoc returns how many array slots of the document that
+// holds seq must be scanned so that the target slot itself is included.
+//
+// The value is a scan count, not a largest index: the target slot index is
+// GetMsgIndex(seq) = (seq-1)%singleGocMsgNum, so the count that covers it is
+// (seq-1)%singleGocMsgNum+1. The previous seq%singleGocMsgNum returned 0 for
+// every seq that is a multiple of singleGocMsgNum, which made the caller skip
+// the current document entirely (DEC-81 B14).
+//
+// An invalid sequence (seq <= 0) keeps the previous return value, so this
+// change does not alter the behaviour of invalid input.
 func (*MsgDocModel) GetLimitForSingleDoc(seq int64) int64 {
-	return seq % singleGocMsgNum
+	if seq <= 0 {
+		return seq % singleGocMsgNum
+	}
+	return (seq-1)%singleGocMsgNum + 1
 }
 
 func (*MsgDocModel) indexGen(conversationID string, seqSuffix int64) string {

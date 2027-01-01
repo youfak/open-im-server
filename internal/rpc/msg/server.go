@@ -83,7 +83,16 @@ type msgServer struct {
 	// is configured, which is the default of a new deployment.
 	revokeGrants lifecycle.GrantVerifier
 
+	// executionGate is the second stage of the two stage deletion gate. It is
+	// never nil: a server that cannot verify an irreversible deletion must
+	// refuse it (maintainer decision 2027-01-01, DEC-81 B1).
+	executionGate lifecycle.ExecutionGate
+
 	adminUserIDs []string
+
+	// controlLedger remembers the control messages of a group that reached
+	// the queue, so a sender that retries one does not deliver it twice.
+	controlLedger controlIdempotencyLedger
 }
 
 func (m *msgServer) addInterceptorHandler(interceptorFunc ...MessageInterceptorFunc) {
@@ -156,6 +165,13 @@ func Start(ctx context.Context, config *Config, client discovery.SvcDiscoveryReg
 	if err != nil {
 		return err
 	}
+	// Fail closed at start up: no durable audit sink exists yet, so every
+	// irreversible deletion is refused until the audit persistence, the
+	// fine-grained permission and the protocol fields of DEC-81 B1, B3 and B7
+	// are implemented and independently accepted. This is a temporary blocking
+	// state the maintainer authorized, not a fix, and the legitimate
+	// administrator deletion path must keep being implemented.
+	executionGate := lifecycle.FailClosedExecutionGate()
 	s := &msgServer{
 		MsgDatabase:            msgDatabase,
 		RegisterCenter:         client,
@@ -170,7 +186,9 @@ func Start(ctx context.Context, config *Config, client discovery.SvcDiscoveryReg
 		StreamMsgDatabase:      controller.NewStreamMsgDatabase(redis.NewStreamMsg(rdb)),
 		tombstones:             tombstones,
 		revokeGrants:           revokeGrants,
+		executionGate:          executionGate,
 		adminUserIDs:           config.Share.IMAdminUser.UserIDs,
+		controlLedger:          newRedisControlIdempotencyLedger(rdb),
 	}
 
 	s.notificationSender = notification.NewNotificationSender(&config.NotificationConfig, notification.WithLocalSendMsg(s.SendMsg))

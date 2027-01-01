@@ -3,7 +3,7 @@ package controller
 import (
 	"context"
 
-	"github.com/golang-jwt/jwt/v4"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/openimsdk/open-im-server/v3/pkg/authverify"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/logsafe"
@@ -12,7 +12,6 @@ import (
 	"github.com/openimsdk/protocol/constant"
 	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/log"
-	"github.com/openimsdk/tools/tokenverify"
 )
 
 type AuthDatabase interface {
@@ -66,7 +65,7 @@ func (a *authDatabase) SetTokenMapByUidPid(ctx context.Context, userID string, p
 func (a *authDatabase) BatchSetTokenMapByUidPid(ctx context.Context, tokens []string) error {
 	setMap := make(map[string]map[string]any)
 	for _, token := range tokens {
-		claims, err := tokenverify.GetClaimFromToken(token, authverify.Secret(a.accessSecret))
+		claims, err := authverify.GetClaimFromToken(token, authverify.Secret(a.accessSecret))
 		if err != nil {
 			continue
 		}
@@ -119,7 +118,7 @@ func (a *authDatabase) CreateToken(ctx context.Context, userID string, platformI
 		}
 	}
 
-	claims := tokenverify.BuildClaims(userID, platformID, a.accessExpire)
+	claims := authverify.BuildClaims(userID, platformID, a.accessExpire)
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	tokenString, err := token.SignedString([]byte(a.accessSecret))
 	if err != nil {
@@ -146,7 +145,7 @@ func (a *authDatabase) checkToken(ctx context.Context, tokens map[int]map[string
 
 	for plfID, tks := range tokens {
 		for k, v := range tks {
-			_, err := tokenverify.GetClaimFromToken(k, authverify.Secret(a.accessSecret))
+			_, err := authverify.GetClaimFromToken(k, authverify.Secret(a.accessSecret))
 			if err != nil || v != constant.NormalToken {
 				deleteToken[plfID] = append(deleteToken[plfID], k)
 			} else {

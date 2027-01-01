@@ -30,6 +30,7 @@ import (
 	"github.com/openimsdk/open-im-server/v3/internal/push"
 	"github.com/openimsdk/open-im-server/v3/internal/rpc/auth"
 	"github.com/openimsdk/open-im-server/v3/internal/rpc/conversation"
+	"github.com/openimsdk/open-im-server/v3/internal/rpc/e2ee"
 	"github.com/openimsdk/open-im-server/v3/internal/rpc/group"
 	"github.com/openimsdk/open-im-server/v3/internal/rpc/msg"
 	"github.com/openimsdk/open-im-server/v3/internal/rpc/relation"
@@ -83,6 +84,7 @@ func main() {
 	putCmd(cmd, false, msg.Start)
 	putCmd(cmd, false, third.Start)
 	putCmd(cmd, false, user.Start)
+	cmd.add("e2ee", false, startE2EE(cmd, inprocess.GetSvcDiscoveryRegistry(), inprocess.GetServiceRegistrar()))
 	putCmd(cmd, false, push.Start)
 	putCmd(cmd, true, msggateway.Start)
 	putCmd(cmd, true, msgtransfer.Start)
@@ -94,6 +96,53 @@ func main() {
 		_, _ = fmt.Fprintf(os.Stderr, "server exit %s", err)
 		os.Exit(1)
 		return
+	}
+}
+
+// e2eeStandaloneConfig carries exactly the configuration documents the E2EE
+// key domain reads. The domain's own Config also holds runtime dependencies
+// (store, token kicker, push invalidator, clock, membership lookup) that no
+// configuration document provides, so the standalone entry assembles the
+// Config explicitly instead of asking parseConf to resolve every field.
+type e2eeStandaloneConfig struct {
+	RpcConfig        config.E2EE
+	Discovery        config.Discovery
+	Share            config.Share
+	LocalCacheConfig config.LocalCache
+	MongoConfig      config.Mongo
+	RedisConfig      config.Redis
+}
+
+// startE2EE mounts the E2EE key domain in the single-process deployment.
+//
+// Without it every /device/* route and every E2EE and capability RPC of a
+// standalone instance reaches an in-process registry that never registered
+// them, so the whole domain answers as if the deployment did not have it.
+//
+// The domain decides for itself what it offers: with E2EE disabled it
+// registers the status and capability services only and leaves the device
+// service unregistered, so a caller receives UNIMPLEMENTED instead of a
+// success that would imply a trust record was created. With E2EE enabled a
+// misconfiguration refuses to start, exactly as it does in the separate
+// openim-rpc-e2ee process.
+//
+// The attachment domain is not mounted here: it needs an object storage
+// engine, and a key domain that is unavailable must never be the reason an
+// encrypted conversation goes down (ADR 0010).
+func startE2EE(cmd *cmds, client discovery.SvcDiscoveryRegistry, server grpc.ServiceRegistrar) func(ctx context.Context) error {
+	return func(ctx context.Context) error {
+		var conf e2eeStandaloneConfig
+		if err := cmd.parseConf(&conf); err != nil {
+			return err
+		}
+		return e2ee.Start(ctx, &e2ee.Config{
+			RpcConfig:        conf.RpcConfig,
+			Discovery:        conf.Discovery,
+			Share:            conf.Share,
+			LocalCacheConfig: conf.LocalCacheConfig,
+			MongoConfig:      conf.MongoConfig,
+			RedisConfig:      conf.RedisConfig,
+		}, client, server)
 	}
 }
 

@@ -26,7 +26,9 @@ import (
 type MemoryStore struct {
 	mu             sync.Mutex
 	version        int64
+	committed      int64
 	oldestRetained int64
+	voided         map[int64]bool
 	tombstones     []Tombstone
 	ranges         []RangeTombstone
 	operations     map[string]recordedOperation
@@ -42,6 +44,7 @@ type recordedOperation struct {
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
 		oldestRetained: 1,
+		voided:         make(map[int64]bool),
 		operations:     make(map[string]recordedOperation),
 	}
 }
@@ -53,28 +56,127 @@ func (s *MemoryStore) Append(_ context.Context, op Operation) (Result, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.appendLocked(op)
+}
 
+// appendLocked is Append with the lock already held.
+//
+// A version is allocated only when no earlier version is undecided, so the
+// allocated version is always exactly the one above the committed watermark.
+// The records are written first and the version is committed afterwards; an
+// operation that cannot be committed stays recorded as a pending intent and
+// is never reported as a completed deletion.
+func (s *MemoryStore) appendLocked(op Operation) (Result, error) {
 	fingerprint := op.fingerprint()
 	if recorded, ok := s.operations[op.OperationID]; ok {
-		if recorded.fingerprint != fingerprint {
-			return Result{}, ErrOperationConflict
-		}
-		replayed := recorded.result
-		replayed.Duplicate = true
-		replayed.Tombstones = copyTombstones(recorded.result.Tombstones)
-		replayed.Ranges = copyRanges(recorded.result.Ranges)
-		return replayed, nil
+		return s.replayLocked(op, recorded, fingerprint)
+	}
+	if s.version != s.committed {
+		// An allocated version was never committed. Nothing may be added above
+		// it until it is authoritatively voided.
+		return Result{}, ErrVersionUndecided
 	}
 
 	s.version++
 	version := s.version
+	result := s.writeRecordsLocked(op, version)
+	if err := s.commitLocked(version); err != nil {
+		return Result{}, err
+	}
+	return result, nil
+}
+
+// replayLocked answers a repeated operation identifier.
+//
+// The operation record alone is not evidence that the deletion happened: the
+// version must be committed, and a version that is not committed yet may only
+// be completed when every record of it is stored.
+func (s *MemoryStore) replayLocked(op Operation, recorded recordedOperation, fingerprint string) (Result, error) {
+	if recorded.fingerprint != fingerprint {
+		return Result{}, ErrOperationConflict
+	}
+	version := recorded.result.DeleteVersion
+	if s.voided[version] {
+		// The version was authoritatively abandoned: its deletion never
+		// happened and must never be reported as done.
+		return Result{}, ErrOperationPending
+	}
+	if version > s.committed {
+		if !s.recordsWholeLocked(op, version) {
+			return Result{}, ErrOperationPending
+		}
+		if err := s.commitLocked(version); err != nil {
+			return Result{}, err
+		}
+	}
+	replayed := recorded.result
+	replayed.Duplicate = true
+	replayed.Tombstones = copyTombstones(recorded.result.Tombstones)
+	replayed.Ranges = copyRanges(recorded.result.Ranges)
+	return replayed, nil
+}
+
+// commitLocked advances the committed watermark to version. It is the only
+// place that moves the watermark forward over a written version.
+func (s *MemoryStore) commitLocked(version int64) error {
+	if s.version != version || s.committed != version-1 {
+		return ErrOperationPending
+	}
+	if s.oldestRetained > version {
+		// The retention window already passed this version, so a late write
+		// must never become effective.
+		return ErrOperationPending
+	}
+	if s.voided[version] {
+		return ErrOperationPending
+	}
+	s.committed = version
+	return nil
+}
+
+// recordsWholeLocked reports whether every record the operation must have
+// written for version is stored, and nothing else is stored for it.
+func (s *MemoryStore) recordsWholeLocked(op Operation, version int64) bool {
+	wantTombstones := op.tombstonesFor(version)
+	wantRanges := op.rangesFor(version)
+	storedTombstones := 0
+	for _, t := range s.tombstones {
+		if t.DeleteVersion == version {
+			storedTombstones++
+		}
+	}
+	storedRanges := 0
+	for _, r := range s.ranges {
+		if r.DeleteVersion == version {
+			storedRanges++
+		}
+	}
+	if storedTombstones != len(wantTombstones) || storedRanges != len(wantRanges) {
+		return false
+	}
+	for _, want := range wantTombstones {
+		if !containsTombstone(s.tombstones, want) {
+			return false
+		}
+	}
+	for _, want := range wantRanges {
+		if !containsRange(s.ranges, want) {
+			return false
+		}
+	}
+	return true
+}
+
+// writeRecordsLocked stores the records and the operation record of one
+// version. It does not commit the version.
+func (s *MemoryStore) writeRecordsLocked(op Operation, version int64) Result {
 	tombstones := op.tombstonesFor(version)
 	ranges := op.rangesFor(version)
 	s.tombstones = append(s.tombstones, tombstones...)
 	s.ranges = append(s.ranges, ranges...)
 	result := Result{DeleteVersion: version, Tombstones: copyTombstones(tombstones), Ranges: copyRanges(ranges)}
-	s.operations[op.OperationID] = recordedOperation{fingerprint: fingerprint, result: result}
-	return result, nil
+	s.operations[op.OperationID] = recordedOperation{fingerprint: op.fingerprint(), result: result}
+	return result
 }
 
 // Hidden implements Store.
@@ -333,12 +435,19 @@ func (s *MemoryStore) Compact(_ context.Context, keepFromVersion int64) (int, er
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if keepFromVersion > s.version+1 {
+	// The window may never move past the committed watermark plus one:
+	// deleting the records of a version that is not committed yet would
+	// destroy evidence whose outcome is still unknown.
+	if keepFromVersion > s.committed+1 {
 		return 0, ErrInvalidArgument
 	}
 	if keepFromVersion <= s.oldestRetained {
 		return 0, nil
 	}
+	// The window moves before the records are reclaimed, and List holds the
+	// same lock, so a reader is never told that a version is still readable
+	// after its records are gone.
+	s.oldestRetained = keepFromVersion
 	kept := s.tombstones[:0]
 	keptRanges := s.ranges[:0]
 	removed := 0
@@ -358,7 +467,6 @@ func (s *MemoryStore) Compact(_ context.Context, keepFromVersion int64) (int, er
 	}
 	s.tombstones = kept
 	s.ranges = keptRanges
-	s.oldestRetained = keepFromVersion
 	return removed, nil
 }
 

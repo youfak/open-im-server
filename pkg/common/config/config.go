@@ -462,6 +462,10 @@ type E2EE struct {
 	KeyPackageFetchesPerMinute int `yaml:"keyPackageFetchesPerMinute"`
 	// ChallengeTTLMs bounds the life of a single-use authorization challenge.
 	ChallengeTTLMs int64 `yaml:"challengeTTLMs"`
+	// MaxDirectoryEntryTTLMs caps how long a published directory entry may stay
+	// valid. An entry that would outlive it, or that never expires, is refused.
+	// Zero means "use the built-in default", not "unlimited".
+	MaxDirectoryEntryTTLMs int64 `yaml:"maxDirectoryEntryTTLMs"`
 
 	// Capability negotiation (AGENTS.md section 45).
 	//
@@ -1137,6 +1141,11 @@ type AllConfig struct {
 	Redis        Redis
 	Share        Share
 	Webhooks     Webhooks
+	E2EE         E2EE
+	// Attachment is the document of the E2EE attachment domain. The cron
+	// domain reads it for its collector, so an entry that does not carry it
+	// cannot configure the cron domain and refuses to start.
+	Attachment Attachment
 }
 
 func (a *AllConfig) Name2Config(name string) any {
@@ -1185,6 +1194,10 @@ func (a *AllConfig) Name2Config(name string) any {
 		return a.Share
 	case a.Webhooks.GetConfigFileName():
 		return a.Webhooks
+	case a.E2EE.GetConfigFileName():
+		return a.E2EE
+	case a.Attachment.GetConfigFileName():
+		return a.Attachment
 	default:
 		return nil
 	}
@@ -1214,6 +1227,8 @@ func (a *AllConfig) GetConfigNames() []string {
 		a.Redis.GetConfigFileName(),
 		a.Share.GetConfigFileName(),
 		a.Webhooks.GetConfigFileName(),
+		a.E2EE.GetConfigFileName(),
+		a.Attachment.GetConfigFileName(),
 	}
 }
 

@@ -63,6 +63,19 @@ func (s *deviceServer) signCheckpoint(userID string, directoryVersion, sequence 
 	}, nil
 }
 
+// defaultMaxDirectoryEntryTTLMs is the longest lifetime a published entry may
+// claim when the deployment does not configure one. It matches the key package
+// default: an entry that would outlive it is refused instead of being kept
+// indefinitely.
+const defaultMaxDirectoryEntryTTLMs = int64(30 * 24 * 60 * 60 * 1000)
+
+func (s *deviceServer) maxDirectoryEntryTTLMs() int64 {
+	if s.config.RpcConfig.MaxDirectoryEntryTTLMs > 0 {
+		return s.config.RpcConfig.MaxDirectoryEntryTTLMs
+	}
+	return defaultMaxDirectoryEntryTTLMs
+}
+
 // PublishDirectoryEntry stores one public key directory entry.
 //
 // The entry must be signed by the device signing key that the server already
@@ -83,9 +96,21 @@ func (s *deviceServer) PublishDirectoryEntry(ctx context.Context, req *pbdevice.
 	if entry.TenantID != s.tenantID() {
 		return nil, errs.ErrNoPermission.WrapMsg("the entry is bound to another tenant")
 	}
+	if entry.OperationID != "" && entry.OperationID != req.OperationID {
+		// The signed header carries the operation of the publish request. An
+		// entry that names another operation would be handed out with a value
+		// the publisher never signed, so it is refused instead of stored.
+		return nil, errs.ErrArgs.WrapMsg("the entry operation does not match the publish operation")
+	}
 	now := s.nowMs()
 	if err := e2eesig.ValidateSignatureWindow(entry.IssuedAt, entry.ExpiresAt, now); err != nil {
 		return nil, errs.ErrNoPermission.WrapMsg("the entry signature is outside its validity window")
+	}
+	// The entry is handed to every peer that looks this account up, so its
+	// lifetime is a deployment decision: a client may not choose a window of
+	// its own, and an entry that never expires is refused.
+	if entry.ExpiresAt <= 0 || entry.ExpiresAt-entry.IssuedAt > s.maxDirectoryEntryTTLMs() {
+		return nil, errs.ErrArgs.WrapMsg("the entry must expire and must not outlive the configured directory entry lifetime")
 	}
 
 	device, err := s.store.GetDevice(ctx, userID, entry.DeviceID)
@@ -148,6 +173,8 @@ func (s *deviceServer) PublishDirectoryEntry(ctx context.Context, req *pbdevice.
 		KeyVersion:            entry.KeyVersion,
 		SignatureInputVersion: entry.SignatureInputVersion,
 		TenantID:              entry.TenantID,
+		IssuedAt:              entry.IssuedAt,
+		OperationID:           req.OperationID,
 	}
 	if err := s.store.UpsertDirectoryEntry(ctx, record); err != nil {
 		if errors.Is(err, e2eestore.ErrConflict) {
@@ -158,11 +185,22 @@ func (s *deviceServer) PublishDirectoryEntry(ctx context.Context, req *pbdevice.
 	return &pbdevice.PublishDirectoryEntryResp{DirectoryVersion: directoryVersion, Sequence: sequence}, nil
 }
 
+// directoryReadAttempts bounds how often a directory read is repeated while
+// the directory keeps changing under it.
+const directoryReadAttempts = 3
+
 // GetDirectoryEntries returns the public key directory of an account.
 //
 // The directory holds public material only, so any authenticated caller may
 // read it: a peer needs it to start a session. It never exposes trust records
 // or login history.
+//
+// Only devices that may take part in encrypted communication are handed out.
+// A device that may no longer act leaves the directory, and nothing about why
+// it left is handed out with it: a reader learns which devices may be reached,
+// never what the server thinks of them. The page and the directory version it
+// belongs to are read as one view, so a reader never receives a page and a
+// checkpoint that never described the same state.
 func (s *deviceServer) GetDirectoryEntries(ctx context.Context, req *pbdevice.GetDirectoryEntriesReq) (*pbdevice.GetDirectoryEntriesResp, error) {
 	if _, err := s.caller(ctx); err != nil {
 		return nil, err
@@ -178,18 +216,58 @@ func (s *deviceServer) GetDirectoryEntries(ctx context.Context, req *pbdevice.Ge
 		limit = maxPageLimit
 	}
 
-	entries, hasMore, err := s.store.DirectoryEntries(ctx, req.UserID, req.SinceSequence, limit)
+	var (
+		entries          []*e2eestore.DirectoryEntry
+		hasMore          bool
+		directoryVersion int64
+	)
+	for attempt := 0; ; attempt++ {
+		before, err := s.store.DirectoryVersion(ctx, req.UserID)
+		if err != nil {
+			return nil, err
+		}
+		entries, hasMore, err = s.store.DirectoryEntries(ctx, req.UserID, req.SinceSequence, limit)
+		if err != nil {
+			return nil, err
+		}
+		after, err := s.store.DirectoryVersion(ctx, req.UserID)
+		if err != nil {
+			return nil, err
+		}
+		if before == after {
+			directoryVersion = after
+			break
+		}
+		if attempt+1 >= directoryReadAttempts {
+			return nil, errs.ErrArgs.WrapMsg("the directory changed while it was read; retry")
+		}
+	}
+
+	// A device that may no longer act is not published. The trust state, the
+	// reason of a change and the login history stay inside the server.
+	devices, err := s.store.ListDevices(ctx, req.UserID)
 	if err != nil {
 		return nil, err
 	}
-	directoryVersion, err := s.store.DirectoryVersion(ctx, req.UserID)
-	if err != nil {
-		return nil, err
+	eligible := make(map[string]struct{}, len(devices))
+	for _, d := range devices {
+		if d.TrustState.CanAct() {
+			eligible[d.DeviceID] = struct{}{}
+		}
 	}
 
 	resp := &pbdevice.GetDirectoryEntriesResp{DirectoryVersion: directoryVersion, HasMore: hasMore}
-	var lastSequence int64
+	// The cursor advances over every entry the page was read from, including
+	// the ones that left the directory, so a reader never re-reads a page it
+	// already consumed and never concludes that it holds the whole directory.
+	lastSequence := req.SinceSequence
 	for _, e := range entries {
+		if e.Sequence > lastSequence {
+			lastSequence = e.Sequence
+		}
+		if _, ok := eligible[e.DeviceID]; !ok {
+			continue
+		}
 		resp.Entries = append(resp.Entries, &pbdevice.PublicKeyDirectoryEntry{
 			DeviceID:              e.DeviceID,
 			UserID:                e.UserID,
@@ -206,9 +284,9 @@ func (s *deviceServer) GetDirectoryEntries(ctx context.Context, req *pbdevice.Ge
 			KeyVersion:            e.KeyVersion,
 			SignatureInputVersion: e.SignatureInputVersion,
 			TenantID:              e.TenantID,
-			IssuedAt:              0,
+			IssuedAt:              e.IssuedAt,
+			OperationID:           e.OperationID,
 		})
-		lastSequence = e.Sequence
 	}
 	checkpoint, err := s.signCheckpoint(req.UserID, directoryVersion, lastSequence)
 	if err != nil {

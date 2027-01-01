@@ -89,7 +89,7 @@ func (d *testDevice) signingPublicKey() []byte {
 
 type testEnv struct {
 	server *deviceServer
-	store  *e2eestore.Memory
+	store  e2eestore.Store
 	kicker *fakeKicker
 	push   *fakePushInvalidator
 	now    int64
@@ -97,7 +97,14 @@ type testEnv struct {
 
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
-	store := e2eestore.NewMemory()
+	return newTestEnvWithStore(t, e2eestore.NewMemory())
+}
+
+// newTestEnvWithStore builds the device service over an injected store, so the
+// same acceptance flow can run against the in-memory store and against the
+// real Mongo one.
+func newTestEnvWithStore(t *testing.T, store e2eestore.Store) *testEnv {
+	t.Helper()
 	kicker := &fakeKicker{}
 	push := &fakePushInvalidator{}
 	env := &testEnv{store: store, kicker: kicker, push: push, now: testNow}

@@ -17,7 +17,6 @@ import (
 	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/log"
 	"github.com/openimsdk/tools/mq"
-	"github.com/openimsdk/tools/utils/datautil"
 )
 
 type MsgTransferDatabase interface {
@@ -85,7 +84,11 @@ func (db *msgTransferDatabase) BatchInsertChat2DB(ctx context.Context, conversat
 		if msg.Status == constant.MsgStatusSending {
 			msg.Status = constant.MsgStatusSendSuccess
 		}
-		msgs[i] = convert.MsgPb2DB(msg)
+		stored, err := convert.MsgPb2DB(msg)
+		if err != nil {
+			return err
+		}
+		msgs[i] = stored
 	}
 	if err := db.BatchInsertBlock(ctx, conversationID, msgs, updateKeyMsg, msgList[0].Seq); err != nil {
 		return err
@@ -222,12 +225,15 @@ func (db *msgTransferDatabase) BatchInsertChat2Cache(ctx context.Context, conver
 		userSeqMap[m.SendID] = m.Seq
 		seqs = append(seqs, m.Seq)
 	}
-	msgToDB := func(msg *sdkws.MsgData) *model.MsgInfoModel {
-		return &model.MsgInfoModel{
-			Msg: convert.MsgPb2DB(msg),
+	stored := make([]*model.MsgInfoModel, 0, lenList)
+	for _, msg := range msgs {
+		converted, err := convert.MsgPb2DB(msg)
+		if err != nil {
+			return 0, false, nil, err
 		}
+		stored = append(stored, &model.MsgInfoModel{Msg: converted})
 	}
-	if err := db.msgCache.SetMessageBySeqs(ctx, conversationID, datautil.Slice(msgs, msgToDB)); err != nil {
+	if err := db.msgCache.SetMessageBySeqs(ctx, conversationID, stored); err != nil {
 		return 0, false, nil, err
 	}
 	return lastMaxSeq, isNew, userSeqMap, nil

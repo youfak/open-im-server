@@ -236,6 +236,7 @@ func (s *deviceServer) UploadKeyPackages(ctx context.Context, req *pbdevice.Uplo
 			SignatureAlgorithm:    int32(pkg.GetSignatureAlgorithm()),
 			SignatureInputVersion: pkg.GetSignatureInputVersion(),
 			TenantID:              pkg.GetTenantID(),
+			UploadOperationID:     req.OperationID,
 			UploadedAt:            now,
 		}
 		if err := s.store.InsertKeyPackage(ctx, record); err != nil {
@@ -293,6 +294,12 @@ func (s *deviceServer) validateUploadedPackage(device *e2eestore.Device, req *pb
 	}
 	if pkg.GetTenantID() != s.tenantID() {
 		return "the package is bound to another tenant"
+	}
+	if pkg.GetOperationID() != "" && pkg.GetOperationID() != req.OperationID {
+		// The signed header carries the operation of the upload request. A
+		// package that names another operation would be handed out with a
+		// value the uploader never signed.
+		return "the package operation does not match the upload operation"
 	}
 	if pkg.GetKeyVersion() != device.KeyVersion {
 		return "the package key version does not match the stored one"
@@ -454,6 +461,7 @@ func (s *deviceServer) FetchKeyPackage(ctx context.Context, req *pbdevice.FetchK
 			OneTime:               claimed.OneTime,
 			IssuedAt:              claimed.IssuedAt,
 			TenantID:              claimed.TenantID,
+			OperationID:           claimed.UploadOperationID,
 		},
 		Remaining: int32(remaining),
 	}, nil

@@ -52,6 +52,30 @@ type MessageRevoked struct {
 }
 
 func (m *msgServer) messageVerification(ctx context.Context, data *msg.SendMsgReq) error {
+	// A control message of a group must reach the members even when the
+	// sender is muted, and it must never carry chat content. Its gate runs
+	// before every other check, and it does not skip the membership check:
+	// a sender that is not a member of the group may not change it.
+	if data != nil && IsMLSControl(data.MsgData) {
+		if err := validateMLSControl(data.MsgData); err != nil {
+			return err
+		}
+		if data.MsgData.SessionType != constant.ReadGroupChatType {
+			return servererrs.ErrArgs.WrapMsg("a control message travels in a group chat only")
+		}
+		// A control message is not chat: this server never lets it raise an
+		// unread count, produce a push or update a conversation, whatever the
+		// client asked for.
+		suppressControlSideEffects(data.MsgData)
+		memberIDs, err := m.GroupLocalCache.GetGroupMemberIDMap(ctx, data.MsgData.GroupID)
+		if err != nil {
+			return err
+		}
+		if _, ok := memberIDs[data.MsgData.SendID]; !ok {
+			return servererrs.ErrNotInGroupYet.Wrap()
+		}
+		return nil
+	}
 	switch data.MsgData.SessionType {
 	case constant.SingleChatType:
 		if datautil.Contain(data.MsgData.SendID, m.adminUserIDs...) {
@@ -141,6 +165,8 @@ func (m *msgServer) messageVerification(ctx context.Context, data *msg.SendMsgRe
 }
 
 func (m *msgServer) encapsulateMsgData(msg *sdkws.MsgData) {
+	// A control message of a group keeps no chat side effect on the way out.
+	suppressControlSideEffects(msg)
 	msg.ServerMsgID = GetMsgID(msg.SendID)
 	if msg.SendTime == 0 {
 		msg.SendTime = timeutil.GetCurrentTimestampByMill()

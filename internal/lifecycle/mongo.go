@@ -68,11 +68,23 @@ type metaDoc struct {
 	ID             string `bson:"_id"`
 	Version        int64  `bson:"version"`
 	OldestRetained int64  `bson:"oldest_retained"`
+	// CommittedVersion is the continuous committed watermark: every version
+	// up to it is either committed or authoritatively void. A ledger written
+	// before the watermark existed carries no value, which is not the same as
+	// zero, because continuity cannot be proven for it and the write paths
+	// must freeze instead of guessing.
+	CommittedVersion *int64 `bson:"committed_version,omitempty"`
+	// VoidVersions are the versions an operator authoritatively abandoned.
+	// A voided version is never reported as a completed operation.
+	VoidVersions []int64 `bson:"void_versions,omitempty"`
 }
 
-// MongoStore is the production Store. It must behave exactly like
-// MemoryStore: the rules are asserted against the in-memory implementation
-// and deployments run this one.
+// MongoStore is the production Store. It follows the same rules as
+// MemoryStore, and the rules are asserted against the in-memory
+// implementation, but the two are not equivalent in every respect: this store
+// writes one collection at a time and reads the retention window and the
+// records in separate round trips, so the concurrency guarantees documented on
+// Append, List and Compact hold only for MemoryStore.
 type MongoStore struct {
 	tombstones *mongo.Collection
 	ranges     *mongo.Collection
@@ -176,7 +188,9 @@ func (s *MongoStore) readMeta(ctx context.Context) (metaDoc, error) {
 	var doc metaDoc
 	err := s.meta.FindOne(ctx, bson.M{"_id": metaLedgerID}).Decode(&doc)
 	if errors.Is(err, mongo.ErrNoDocuments) {
-		return metaDoc{ID: metaLedgerID, OldestRetained: 1}, nil
+		// Nothing was ever recorded, so the watermark is known and empty.
+		zero := int64(0)
+		return metaDoc{ID: metaLedgerID, OldestRetained: 1, CommittedVersion: &zero}, nil
 	}
 	if err != nil {
 		return metaDoc{}, err
@@ -187,22 +201,132 @@ func (s *MongoStore) readMeta(ctx context.Context) (metaDoc, error) {
 	return doc, nil
 }
 
-// nextVersion allocates the next delete version. A version is never reused
-// and never decreases; a gap is possible when an operation is rolled back.
-func (s *MongoStore) nextVersion(ctx context.Context) (int64, error) {
-	opts := options.FindOneAndUpdate().SetUpsert(true).SetReturnDocument(options.After)
+// ensureMeta creates the ledger document with a known watermark. It never
+// changes an existing ledger.
+func (s *MongoStore) ensureMeta(ctx context.Context) error {
+	_, err := s.meta.UpdateOne(ctx,
+		bson.M{"_id": metaLedgerID},
+		bson.M{"$setOnInsert": bson.M{
+			"version":           int64(0),
+			"committed_version": int64(0),
+			"oldest_retained":   int64(1),
+			"void_versions":     bson.A{},
+		}},
+		options.Update().SetUpsert(true),
+	)
+	return err
+}
+
+// allocateVersion allocates the next delete version, and only when no earlier
+// version is undecided: the condition is evaluated on the ledger document
+// itself, so it is authoritative against a concurrent allocation.
+//
+// A version is never reused and never decreases.
+func (s *MongoStore) allocateVersion(ctx context.Context) (int64, error) {
+	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
 	var doc metaDoc
 	err := s.meta.FindOneAndUpdate(ctx,
-		bson.M{"_id": metaLedgerID},
-		bson.M{"$inc": bson.M{"version": 1}, "$setOnInsert": bson.M{"oldest_retained": 1}},
+		bson.M{
+			"_id":   metaLedgerID,
+			"$expr": bson.M{"$eq": bson.A{"$version", "$committed_version"}},
+		},
+		bson.M{"$inc": bson.M{"version": 1}},
 		opts).Decode(&doc)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return 0, ErrVersionUndecided
+	}
 	if err != nil {
 		return 0, err
 	}
 	return doc.Version, nil
 }
 
+// commitVersion advances the committed watermark to version. The condition is
+// the authoritative mutex between committing a version and moving the
+// retention window: a version that the window already passed, or that was
+// voided, can never be committed.
+func (s *MongoStore) commitVersion(ctx context.Context, version int64) error {
+	res, err := s.meta.UpdateOne(ctx,
+		bson.M{
+			"_id":               metaLedgerID,
+			"version":           version,
+			"committed_version": version - 1,
+			"oldest_retained":   bson.M{"$lte": version},
+			"void_versions":     bson.M{"$ne": version},
+		},
+		bson.M{"$set": bson.M{"committed_version": version}},
+	)
+	if err != nil {
+		return err
+	}
+	if res.ModifiedCount != 1 {
+		return ErrOperationPending
+	}
+	return nil
+}
+
+// recordsWhole reports whether every record the operation must have written
+// for version is stored, and nothing else is stored for it.
+func (s *MongoStore) recordsWhole(ctx context.Context, op Operation, version int64) (bool, error) {
+	wantTombstones := op.tombstonesFor(version)
+	wantRanges := op.rangesFor(version)
+
+	cur, err := s.tombstones.Find(ctx, bson.M{"delete_version": version})
+	if err != nil {
+		return false, err
+	}
+	defer cur.Close(ctx)
+	storedTombstones := make([]Tombstone, 0, len(wantTombstones))
+	for cur.Next(ctx) {
+		var d tombstoneDoc
+		if err := cur.Decode(&d); err != nil {
+			return false, err
+		}
+		storedTombstones = append(storedTombstones, fromDoc(d))
+	}
+	if err := cur.Err(); err != nil {
+		return false, err
+	}
+
+	rcur, err := s.ranges.Find(ctx, bson.M{"delete_version": version})
+	if err != nil {
+		return false, err
+	}
+	defer rcur.Close(ctx)
+	storedRanges := make([]RangeTombstone, 0, len(wantRanges))
+	for rcur.Next(ctx) {
+		var d rangeDoc
+		if err := rcur.Decode(&d); err != nil {
+			return false, err
+		}
+		storedRanges = append(storedRanges, fromRangeDoc(d))
+	}
+	if err := rcur.Err(); err != nil {
+		return false, err
+	}
+
+	if len(storedTombstones) != len(wantTombstones) || len(storedRanges) != len(wantRanges) {
+		return false, nil
+	}
+	for _, want := range wantTombstones {
+		if !containsTombstone(storedTombstones, want) {
+			return false, nil
+		}
+	}
+	for _, want := range wantRanges {
+		if !containsRange(storedRanges, want) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // replay returns the recorded result of an operation identifier.
+//
+// The operation record alone is not evidence that the deletion happened. The
+// version must be committed; a version that is not committed yet may only be
+// completed when every record of it is stored, and a voided version is never
+// reported as a completed operation.
 func (s *MongoStore) replay(ctx context.Context, op Operation, fingerprint string) (Result, bool, error) {
 	var rec operationDoc
 	err := s.operations.FindOne(ctx, bson.M{"operation_id": op.OperationID}).Decode(&rec)
@@ -215,6 +339,29 @@ func (s *MongoStore) replay(ctx context.Context, op Operation, fingerprint strin
 	if rec.Fingerprint != fingerprint {
 		return Result{}, false, ErrOperationConflict
 	}
+	meta, err := s.readMeta(ctx)
+	if err != nil {
+		return Result{}, false, err
+	}
+	if meta.CommittedVersion == nil {
+		return Result{}, false, ErrWatermarkUnknown
+	}
+	version := rec.DeleteVersion
+	if containsVersion(meta.VoidVersions, version) {
+		return Result{}, false, ErrOperationPending
+	}
+	if version > *meta.CommittedVersion {
+		whole, err := s.recordsWhole(ctx, op, version)
+		if err != nil {
+			return Result{}, false, err
+		}
+		if !whole {
+			return Result{}, false, ErrOperationPending
+		}
+		if err := s.commitVersion(ctx, version); err != nil {
+			return Result{}, false, err
+		}
+	}
 	return Result{
 		DeleteVersion: rec.DeleteVersion,
 		Tombstones:    copyTombstones(op.tombstonesFor(rec.DeleteVersion)),
@@ -225,11 +372,16 @@ func (s *MongoStore) replay(ctx context.Context, op Operation, fingerprint strin
 
 // Append implements Store.
 //
-// The operation record is written before the tombstones, because an
-// operation record without its tombstones would make a replay report
-// success for a deletion that never happened. If the tombstones cannot be
-// written, both are removed again, so a failed operation writes nothing
-// that a later replay could mistake for a completed deletion.
+// The records are written first and the version is committed afterwards. An
+// operation that cannot be committed is never rolled back into nothing: the
+// operation record and whatever was written stay as a pending intent, the
+// version stays undecided, and no later operation is added above it. A retry
+// whose records turn out to be whole still completes the commit. A version that
+// was allocated and never written can be voided with evidence; a version whose
+// records were written only in part can neither be committed nor voided, so the
+// ledger stays frozen until a recovery that does not exist yet is designed and
+// authorised. A deletion is therefore never reported as completed unless the
+// committed watermark proves it.
 func (s *MongoStore) Append(ctx context.Context, op Operation) (Result, error) {
 	if err := op.Validate(); err != nil {
 		return Result{}, err
@@ -241,7 +393,20 @@ func (s *MongoStore) Append(ctx context.Context, op Operation) (Result, error) {
 		return res, nil
 	}
 
-	version, err := s.nextVersion(ctx)
+	if err := s.ensureMeta(ctx); err != nil {
+		return Result{}, err
+	}
+	meta, err := s.readMeta(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	if meta.CommittedVersion == nil {
+		// Continuity cannot be proven for a ledger written before the
+		// watermark existed, so nothing may be added to it.
+		return Result{}, ErrWatermarkUnknown
+	}
+
+	version, err := s.allocateVersion(ctx)
 	if err != nil {
 		return Result{}, err
 	}
@@ -253,7 +418,16 @@ func (s *MongoStore) Append(ctx context.Context, op Operation) (Result, error) {
 	}
 	if _, err := s.operations.InsertOne(ctx, rec); err != nil {
 		if mongo.IsDuplicateKeyError(err) {
-			// A concurrent request already recorded this operation identifier.
+			// A concurrent request already recorded this operation identifier, so
+			// nothing was written for the version this call allocated. That is
+			// authoritative evidence that the version is empty, and it may be
+			// voided instead of freezing the ledger. VoidUndecidedVersion
+			// re-checks that emptiness itself, with a zero record count for the
+			// version and one conditional update, so a version that has records
+			// is never voided here.
+			if voidErr := s.VoidUndecidedVersion(ctx, version); voidErr != nil {
+				return Result{}, voidErr
+			}
 			res, ok, replayErr := s.replay(ctx, op, fingerprint)
 			if replayErr != nil {
 				return Result{}, replayErr
@@ -275,22 +449,18 @@ func (s *MongoStore) Append(ctx context.Context, op Operation) (Result, error) {
 	for _, r := range ranges {
 		rangeDocs = append(rangeDocs, toRangeDoc(r))
 	}
-	rollback := func() {
-		_, _ = s.tombstones.DeleteMany(ctx, bson.M{"delete_version": version})
-		_, _ = s.ranges.DeleteMany(ctx, bson.M{"delete_version": version})
-		_, _ = s.operations.DeleteOne(ctx, bson.M{"operation_id": op.OperationID})
-	}
 	if len(docs) > 0 {
 		if _, err := s.tombstones.InsertMany(ctx, docs); err != nil {
-			rollback()
 			return Result{}, err
 		}
 	}
 	if len(rangeDocs) > 0 {
 		if _, err := s.ranges.InsertMany(ctx, rangeDocs); err != nil {
-			rollback()
 			return Result{}, err
 		}
+	}
+	if err := s.commitVersion(ctx, version); err != nil {
+		return Result{}, err
 	}
 	return Result{DeleteVersion: version, Tombstones: copyTombstones(tombstones), Ranges: copyRanges(ranges)}, nil
 }
@@ -630,11 +800,43 @@ func (s *MongoStore) Compact(ctx context.Context, keepFromVersion int64) (int, e
 	if err != nil {
 		return 0, err
 	}
-	if keepFromVersion > meta.Version+1 {
+	if meta.CommittedVersion == nil {
+		return 0, ErrWatermarkUnknown
+	}
+	// The window may never move past the committed watermark plus one:
+	// deleting the records of a version that is not committed yet would
+	// destroy evidence whose outcome is still unknown.
+	if keepFromVersion > *meta.CommittedVersion+1 {
 		return 0, ErrInvalidArgument
 	}
 	if keepFromVersion <= meta.OldestRetained {
 		return 0, nil
+	}
+	// The window moves before the records are reclaimed, and only against the
+	// state it was checked against, so a reader that reads the window after
+	// this update is told to take a full snapshot. This does not close the race
+	// for a reader that read the window before it: List reads the window and
+	// the records in separate round trips, so such a reader can still see the
+	// old window and then find the records gone. Closing that needs a single
+	// atomic read, which this store does not have.
+	//
+	// This implements only the window-before-reclaim ordering of ADR 0133
+	// section 4.5. The independent deletion evidence and the authoritative
+	// full snapshot its first two steps require do not exist in this
+	// repository, so the protection gap is not closed here.
+	windowRes, err := s.meta.UpdateOne(ctx,
+		bson.M{
+			"_id":               metaLedgerID,
+			"committed_version": *meta.CommittedVersion,
+			"oldest_retained":   meta.OldestRetained,
+		},
+		bson.M{"$max": bson.M{"oldest_retained": keepFromVersion}},
+	)
+	if err != nil {
+		return 0, err
+	}
+	if windowRes.ModifiedCount != 1 {
+		return 0, ErrWindowChanged
 	}
 	res, err := s.tombstones.DeleteMany(ctx, bson.M{"delete_version": bson.M{"$lt": keepFromVersion}})
 	if err != nil {
@@ -642,12 +844,6 @@ func (s *MongoStore) Compact(ctx context.Context, keepFromVersion int64) (int, e
 	}
 	rangeRes, err := s.ranges.DeleteMany(ctx, bson.M{"delete_version": bson.M{"$lt": keepFromVersion}})
 	if err != nil {
-		return 0, err
-	}
-	if _, err := s.meta.UpdateOne(ctx,
-		bson.M{"_id": metaLedgerID},
-		bson.M{"$max": bson.M{"oldest_retained": keepFromVersion}},
-	); err != nil {
 		return 0, err
 	}
 	return int(res.DeletedCount) + int(rangeRes.DeletedCount), nil

@@ -28,7 +28,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang-jwt/jwt/v4"
+	"github.com/golang-jwt/jwt/v5"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -53,7 +53,6 @@ import (
 	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/log"
 	"github.com/openimsdk/tools/mcontext"
-	"github.com/openimsdk/tools/tokenverify"
 )
 
 // The tests in this file drive the authentication chain end to end across the
@@ -103,6 +102,10 @@ type fakeAuthDatabase struct {
 	expireDays int64
 	// tokens[userID][platformID][token] = constant.NormalToken / KickedToken
 	tokens map[string]map[int]map[string]int
+	// issueOverride, when set, replaces the claim set the fake mints. It lets
+	// a test mint a token the server itself would never mint, which is the only
+	// way to reach a guard that exists for a claim set no issuer produces.
+	issueOverride func(userID string, platformID int) authverify.Claims
 }
 
 func newFakeAuthDatabase(secret string) *fakeAuthDatabase {
@@ -114,7 +117,10 @@ func newFakeAuthDatabase(secret string) *fakeAuthDatabase {
 }
 
 func (f *fakeAuthDatabase) issueLocked(userID string, platformID int, ttlDays int64) (string, error) {
-	claims := tokenverify.BuildClaims(userID, platformID, ttlDays)
+	claims := authverify.BuildClaims(userID, platformID, ttlDays)
+	if f.issueOverride != nil {
+		claims = f.issueOverride(userID, platformID)
+	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	signed, err := token.SignedString([]byte(f.secret))
 	if err != nil {
@@ -168,7 +174,7 @@ func (f *fakeAuthDatabase) BatchSetTokenMapByUidPid(_ context.Context, tokens []
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, token := range tokens {
-		claims, err := tokenverify.GetClaimFromToken(token, authverify.Secret(f.secret))
+		claims, err := authverify.GetClaimFromToken(token, authverify.Secret(f.secret))
 		if err != nil {
 			continue
 		}
@@ -598,16 +604,16 @@ func (e *authChainEnv) parseToken(token string) (*pbauth.ParseTokenResp, error) 
 
 // chainTokenClaims parses a token that is expected to be a valid, unexpired
 // JWT. It never reports the token or the wrapped error text.
-func (e *authChainEnv) tokenClaims(token string) *tokenverify.Claims {
+func (e *authChainEnv) tokenClaims(token string) *authverify.Claims {
 	e.t.Helper()
-	claims, err := tokenverify.GetClaimFromToken(token, authverify.Secret(chainSecret))
+	claims, err := authverify.GetClaimFromToken(token, authverify.Secret(chainSecret))
 	if err != nil {
 		e.t.Fatalf("token must be a valid JWT, parse failed with code %d", chainErrorCode(err))
 	}
 	return claims
 }
 
-func (e *authChainEnv) signClaims(claims tokenverify.Claims) string {
+func (e *authChainEnv) signClaims(claims authverify.Claims) string {
 	e.t.Helper()
 	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(chainSecret))
 	if err != nil {
@@ -1364,7 +1370,7 @@ func TestParseTokenRefusesInvalidTokens(t *testing.T) {
 	env.mustParse(liveToken)
 
 	t.Run("expired token", func(t *testing.T) {
-		expired := env.signClaims(tokenverify.BuildClaims(chainUserID, int(constant.AndroidPlatformID), -1))
+		expired := env.signClaims(authverify.BuildClaims(chainUserID, int(constant.AndroidPlatformID), -1))
 		_, err := env.parseToken(expired)
 		requireChainErrorCode(t, err, servererrs.TokenExpiredError, "ParseToken of an expired token")
 	})
@@ -1375,7 +1381,7 @@ func TestParseTokenRefusesInvalidTokens(t *testing.T) {
 	})
 
 	t.Run("token signed with another secret", func(t *testing.T) {
-		claims := tokenverify.BuildClaims(chainUserID, int(constant.AndroidPlatformID), 1)
+		claims := authverify.BuildClaims(chainUserID, int(constant.AndroidPlatformID), 1)
 		foreign, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte("another-secret"))
 		if err != nil {
 			t.Fatalf("sign test token: %v", err)
@@ -1385,7 +1391,7 @@ func TestParseTokenRefusesInvalidTokens(t *testing.T) {
 	})
 
 	t.Run("validly signed token that was never issued", func(t *testing.T) {
-		unissued := env.signClaims(tokenverify.BuildClaims(chainUserID, int(constant.AndroidPlatformID), 1))
+		unissued := env.signClaims(authverify.BuildClaims(chainUserID, int(constant.AndroidPlatformID), 1))
 		_, err := env.parseToken(unissued)
 		requireChainErrorCode(t, err, servererrs.TokenNotExistError, "ParseToken of an unissued token")
 	})

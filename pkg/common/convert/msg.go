@@ -17,12 +17,22 @@ package convert
 import (
 	"github.com/openimsdk/open-im-server/v3/pkg/common/storage/model"
 	"github.com/openimsdk/protocol/constant"
+	pbe2ee "github.com/openimsdk/protocol/e2ee"
 	"github.com/openimsdk/protocol/sdkws"
+	"github.com/openimsdk/tools/errs"
+	"google.golang.org/protobuf/proto"
 )
 
-func MsgPb2DB(msg *sdkws.MsgData) *model.MsgDataModel {
+// MsgPb2DB converts a wire message into the form the message store keeps.
+//
+// The end-to-end encrypted envelope is carried through unchanged: the server
+// stores its serialized bytes and never inspects them. A message whose
+// envelope cannot be serialized is refused instead of being stored without
+// it, because a stored message that lost its envelope can never be delivered
+// again: the receiving client refuses a message that arrives without one.
+func MsgPb2DB(msg *sdkws.MsgData) (*model.MsgDataModel, error) {
 	if msg == nil {
-		return nil
+		return nil, nil
 	}
 	var msgDataModel model.MsgDataModel
 	msgDataModel.SendID = msg.SendID
@@ -54,12 +64,24 @@ func MsgPb2DB(msg *sdkws.MsgData) *model.MsgDataModel {
 	msgDataModel.AtUserIDList = msg.AtUserIDList
 	msgDataModel.AttachedInfo = msg.AttachedInfo
 	msgDataModel.Ex = msg.Ex
-	return &msgDataModel
+	if env := msg.GetE2EeEnvelope(); env != nil {
+		raw, err := proto.Marshal(env)
+		if err != nil {
+			return nil, errs.WrapMsg(err, "the encrypted envelope could not be serialized")
+		}
+		msgDataModel.E2EEEnvelope = raw
+	}
+	return &msgDataModel, nil
 }
 
-func MsgDB2Pb(msgModel *model.MsgDataModel) *sdkws.MsgData {
+// MsgDB2Pb converts a stored message back into a wire message.
+//
+// A stored envelope that cannot be read is an error, never a message without
+// an envelope: dropping it silently would turn an unreadable record into a
+// message that looks like plaintext.
+func MsgDB2Pb(msgModel *model.MsgDataModel) (*sdkws.MsgData, error) {
 	if msgModel == nil {
-		return nil
+		return nil, nil
 	}
 	var msg sdkws.MsgData
 	msg.SendID = msgModel.SendID
@@ -94,5 +116,12 @@ func MsgDB2Pb(msgModel *model.MsgDataModel) *sdkws.MsgData {
 	msg.AtUserIDList = msgModel.AtUserIDList
 	msg.AttachedInfo = msgModel.AttachedInfo
 	msg.Ex = msgModel.Ex
-	return &msg
+	if len(msgModel.E2EEEnvelope) > 0 {
+		env := new(pbe2ee.EncryptedEnvelope)
+		if err := proto.Unmarshal(msgModel.E2EEEnvelope, env); err != nil {
+			return nil, errs.WrapMsg(err, "the stored encrypted envelope could not be read")
+		}
+		msg.E2EeEnvelope = env
+	}
+	return &msg, nil
 }

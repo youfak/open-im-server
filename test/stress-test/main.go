@@ -354,7 +354,7 @@ func main() {
 	}
 
 	st.AdminToken = token
-	fmt.Println("Admin Token present:", st.AdminToken != "", "bytes:", len(st.AdminToken))
+	fmt.Println("Admin Token present:", st.AdminToken != "")
 	fmt.Println("ApiAddress:", ApiAddress)
 
 	st.DefaultGroupID = DefaultGroupID

@@ -44,7 +44,6 @@ import (
 	"github.com/openimsdk/tools/discovery"
 	"github.com/openimsdk/tools/errs"
 	"github.com/openimsdk/tools/log"
-	"github.com/openimsdk/tools/tokenverify"
 )
 
 type authServer struct {
@@ -183,9 +182,18 @@ func (s *authServer) GetUserToken(ctx context.Context, req *pbauth.GetUserTokenR
 	}
 
 	if boundDevice != nil {
-		claims, cerr := tokenverify.GetClaimFromToken(token, authverify.Secret(s.config.Share.Secret))
+		claims, cerr := authverify.GetClaimFromToken(token, authverify.Secret(s.config.Share.Secret))
 		if cerr != nil {
 			return nil, cerr
+		}
+		if claims.ID == "" {
+			// The binding is keyed on the token id. A token that carries none
+			// would share one key with every other token of the same user and
+			// platform that carries none, so a single device would answer for
+			// all of them. Refuse instead of writing a key that cannot
+			// identify a token. Every issuance path writes a token id, so this
+			// refuses nothing that exists today.
+			return nil, errs.ErrTokenUnknown.WrapMsg("cannot bind a token that carries no token id")
 		}
 		if berr := s.deviceStore.BindToken(ctx, &e2eestore.TokenBinding{
 			UserID:     req.UserID,
@@ -215,8 +223,8 @@ func (s *authServer) GetExistingToken(ctx context.Context, req *pbauth.GetExisti
 	}, nil
 }
 
-func (s *authServer) parseToken(ctx context.Context, tokensString string) (claims *tokenverify.Claims, err error) {
-	claims, err = tokenverify.GetClaimFromToken(tokensString, authverify.Secret(s.config.Share.Secret))
+func (s *authServer) parseToken(ctx context.Context, tokensString string) (claims *authverify.Claims, err error) {
+	claims, err = authverify.GetClaimFromToken(tokensString, authverify.Secret(s.config.Share.Secret))
 	if err != nil {
 		return nil, err
 	}
@@ -263,13 +271,25 @@ func (s *authServer) ParseToken(ctx context.Context, req *pbauth.ParseTokenReq) 
 	}
 	resp.UserID = claims.UserID
 	resp.PlatformID = int32(claims.PlatformID)
+	if claims.ExpiresAt == nil {
+		// The verifier keeps accepting a token without exp, because requiring
+		// the claim is a policy decision recorded in DEC-92 section 6.3 and
+		// not a migration detail. This method still cannot report an expiry
+		// the token does not carry, and it must not invent one: a caller acts
+		// on the value it is given.
+		return nil, errs.ErrTokenUnknown.WrapMsg("the token carries no expiry")
+	}
 	resp.ExpireTimeSeconds = claims.ExpiresAt.Unix()
 
 	// A token that was issued to a device stays subject to that device: a
 	// device that may no longer act must fail even while its token is
 	// unexpired. That is every state other than TRUSTED, ACTIVE and INACTIVE:
 	// PENDING and SUSPENDED are not terminal, but they may not hold a session.
-	if s.deviceStore != nil {
+	// A token without a token id is never device bound. The binding is keyed
+	// on the token id, so a lookup with an empty id would return whatever
+	// binding sits under that key, which is not this token. It is reported as
+	// unbound, exactly like a token of a deployment that does not bind.
+	if s.deviceStore != nil && claims.ID != "" {
 		deviceID, derr := s.deviceStore.DeviceForToken(ctx, claims.UserID, int32(claims.PlatformID), claims.ID)
 		switch {
 		case derr == nil:

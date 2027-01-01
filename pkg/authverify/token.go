@@ -18,18 +18,11 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/golang-jwt/jwt/v4"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/servererrs"
 	"github.com/openimsdk/protocol/constant"
 	"github.com/openimsdk/tools/mcontext"
 	"github.com/openimsdk/tools/utils/datautil"
 )
-
-func Secret(secret string) jwt.Keyfunc {
-	return func(token *jwt.Token) (any, error) {
-		return []byte(secret), nil
-	}
-}
 
 func CheckAdmin(ctx context.Context) error {
 	if IsAdmin(ctx) {
