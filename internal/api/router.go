@@ -21,6 +21,7 @@ import (
 	"github.com/openimsdk/open-im-server/v3/pkg/common/prommetrics"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/servererrs"
 	"github.com/openimsdk/open-im-server/v3/pkg/rpcli"
+	pbattachment "github.com/openimsdk/protocol/attachment"
 	pbAuth "github.com/openimsdk/protocol/auth"
 	"github.com/openimsdk/protocol/constant"
 	"github.com/openimsdk/protocol/conversation"
@@ -206,6 +207,18 @@ func newGinRouter(ctx context.Context, client discovery.SvcDiscoveryRegistry, cf
 		deviceRouterGroup.POST("/list_device_login_records", d.ListDeviceLoginRecords)
 		deviceRouterGroup.POST("/get_device_policy", d.GetDevicePolicy)
 		deviceRouterGroup.POST("/list_device_revocations", d.ListDeviceRevocations)
+	}
+
+	// encrypted attachment routing group
+	{
+		att := NewAttachmentApi(pbattachment.NewAttachmentServiceClient(e2eeConn))
+		attachmentRouterGroup := r.Group("/attachment")
+		attachmentRouterGroup.POST("/initiate_e2ee_upload", att.InitiateE2EEUpload)
+		attachmentRouterGroup.POST("/sign_e2ee_upload_parts", att.SignE2EEUploadParts)
+		attachmentRouterGroup.POST("/complete_e2ee_upload", att.CompleteE2EEUpload)
+		attachmentRouterGroup.POST("/abort_e2ee_upload", att.AbortE2EEUpload)
+		attachmentRouterGroup.POST("/get_e2ee_attachment_url", att.GetE2EEAttachmentURL)
+		attachmentRouterGroup.POST("/list_lifecycle_events", att.ListAttachmentLifecycleEvents)
 	}
 
 	g := NewGroupApi(group.NewGroupClient(groupConn))
