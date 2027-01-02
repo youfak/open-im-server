@@ -28,16 +28,32 @@ jobs:
       - name: Checkout Server repository
         uses: actions/checkout@v7.0.0
 
+      - name: Check out the protocol fork at a pinned commit
+        # The E2EE protocol namespaces exist only in this fork, so the build
+        # resolves them from the working tree through a temporary go.work.
+        uses: actions/checkout@v7.0.0
+        with:
+          repository: youfak/protocol
+          ref: 4f7f33b7c09c35f8f1c870a0ccc23274b7c94504
+          path: protocol
+
       - name: Set up Go ${{ matrix.go_version }}
         uses: actions/setup-go@v6.5.0
         with:
           go-version: ${{ matrix.go_version }}
 
+      - name: Create the temporary workspace
+        run: |
+          set -euo pipefail
+          go work init . ./protocol
+          cat go.work
+
       - name: Get Server dependencies
         run: |
+          # go mod tidy and go mod download resolve per module and ignore
+          # go.work, so neither can run while the protocol fork is only
+          # reachable through the workspace.
           go install github.com/magefile/mage@latest
-          go mod tidy
-          go mod download
 
       - name: Set up infra services
         uses: hoverkraft-tech/compose-action@v3.0.0
@@ -73,6 +89,8 @@ jobs:
           path: "chat-repo"
 
       - name: Get Chat dependencies
+        env:
+          GOWORK: "off"
         run: |
           cd ${{ github.workspace }}/chat-repo
           go mod tidy
@@ -85,6 +103,8 @@ jobs:
           yq e '.openIM.secret = 123456' -i ${{ env.SHARE_CONFIG_PATH }}
 
       - name: Build and test Chat Services
+        env:
+          GOWORK: "off"
         run: |
           cd ${{ github.workspace }}/chat-repo
           mage build
@@ -194,6 +214,15 @@ jobs:
       - name: Checkout Server repository
         uses: actions/checkout@v7.0.0
 
+      - name: Check out the protocol fork at a pinned commit
+        # The E2EE protocol namespaces exist only in this fork, so the server
+        # resolves them from the working tree through a temporary go.work.
+        uses: actions/checkout@v7.0.0
+        with:
+          repository: youfak/protocol
+          ref: 4f7f33b7c09c35f8f1c870a0ccc23274b7c94504
+          path: protocol
+
       - name: Checkout SDK repository
         uses: actions/checkout@v7.0.0
         with:
@@ -206,10 +235,16 @@ jobs:
         with:
           go-version: ${{ matrix.go_version }}
 
+      - name: Create the temporary workspace
+        run: |
+          set -euo pipefail
+          go work init . ./protocol
+          cat go.work
+
       - name: Get Server dependencies
         run: |
+          # go mod download resolves per module and ignores go.work.
           go install github.com/magefile/mage@latest
-          go mod download
 
       - name: Modify Server Configuration
         run: |
@@ -225,6 +260,8 @@ jobs:
           mage check
 
       - name: Build test SDK core
+        env:
+          GOWORK: "off"
         run: |
           cd ${{ env.SDK_DIR }}
           go mod tidy
