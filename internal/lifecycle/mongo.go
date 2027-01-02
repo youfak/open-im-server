@@ -671,7 +671,8 @@ func (s *MongoStore) HiddenCount(ctx context.Context, conversationID string, use
 	return countHiddenUnion(intervals, singles), nil
 }
 
-// List implements Store. A page never splits one version.
+// List implements Store. A page never splits one version, and only versions
+// at or below the committed watermark are listed.
 func (s *MongoStore) List(ctx context.Context, conversationID string, userID string, sinceDeleteVersion int64, limit int) (Page, error) {
 	if conversationID == "" || userID == "" {
 		return Page{}, ErrInvalidArgument
@@ -686,6 +687,12 @@ func (s *MongoStore) List(ctx context.Context, conversationID string, userID str
 	if err != nil {
 		return Page{}, err
 	}
+	if meta.CommittedVersion == nil {
+		// Continuity cannot be proven for this ledger, so no record may be
+		// listed as complete.
+		return Page{}, ErrWatermarkUnknown
+	}
+	watermark := *meta.CommittedVersion
 	page := Page{
 		DeleteVersion:     sinceDeleteVersion,
 		NextSince:         sinceDeleteVersion,
@@ -694,7 +701,7 @@ func (s *MongoStore) List(ctx context.Context, conversationID string, userID str
 	opts := options.Find().SetSort(bson.D{{Key: "delete_version", Value: 1}, {Key: "seq", Value: 1}})
 	cur, err := s.tombstones.Find(ctx, bson.M{
 		"conversation_id": conversationID,
-		"delete_version":  bson.M{"$gt": sinceDeleteVersion},
+		"delete_version":  bson.M{"$gt": sinceDeleteVersion, "$lte": watermark},
 	}, opts)
 	if err != nil {
 		return Page{}, err
@@ -743,6 +750,11 @@ func (s *MongoStore) List(ctx context.Context, conversationID string, userID str
 		r := fromRangeDoc(d)
 		if !r.Valid() {
 			return Page{}, ErrUnreadableRecord
+		}
+		if r.DeleteVersion > watermark {
+			// A version whose records were written but not committed yet is
+			// skipped, so the caller can never advance its cursor past it.
+			continue
 		}
 		if r.DeleteVersion <= sinceDeleteVersion {
 			continue

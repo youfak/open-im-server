@@ -357,6 +357,9 @@ func (s *MemoryStore) List(_ context.Context, conversationID string, userID stri
 	}
 
 	// The stream is grouped by version so a page never splits one version.
+	// Only versions at or below the committed watermark are listed: a version
+	// whose records were written but not committed yet is skipped, so the
+	// caller can never advance its cursor past it and lose its records.
 	var versions []int64
 	grouped := make(map[int64][]Tombstone)
 	groupedRanges := make(map[int64][]RangeTombstone)
@@ -369,6 +372,9 @@ func (s *MemoryStore) List(_ context.Context, conversationID string, userID stri
 	}
 	for _, t := range s.tombstones {
 		if t.ConversationID != conversationID || t.DeleteVersion <= sinceDeleteVersion {
+			continue
+		}
+		if t.DeleteVersion > s.committed {
 			continue
 		}
 		if !t.Hides(userID) {
@@ -386,6 +392,9 @@ func (s *MemoryStore) List(_ context.Context, conversationID string, userID stri
 		// have been applied correctly either.
 		if !r.Valid() {
 			return Page{}, ErrUnreadableRecord
+		}
+		if r.DeleteVersion > s.committed {
+			continue
 		}
 		if r.DeleteVersion <= sinceDeleteVersion {
 			continue

@@ -97,10 +97,15 @@ type Store interface {
 	//     disclosed;
 	//   - a page never splits one version, so a caller never applies half of a
 	//     version because of the page limit; a version larger than the limit is
-	//     still returned whole. A version whose records were only partly written
-	//     can still be returned incomplete, because an append writes its records
-	//     one collection at a time and List does not filter on the committed
-	//     watermark;
+	//     still returned whole. Only records whose delete version is at or
+	//     below the committed watermark are returned: a version written but
+	//     not committed yet is skipped without an error and without setting
+	//     HasMore, and a later pull returns it whole once it is committed;
+	//   - Page.DeleteVersion and Page.NextSince never exceed the committed
+	//     watermark, and an empty page reports the requested cursor;
+	//   - a ledger whose committed watermark is unknown returns
+	//     ErrWatermarkUnknown and lists nothing, because continuity cannot be
+	//     proven for it;
 	//   - Page.Ranges carries the range records of the same versions and must
 	//     be applied together with Page.Tombstones;
 	//   - NeedsFullSnapshot is set when the cursor fell behind the retention
