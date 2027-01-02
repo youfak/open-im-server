@@ -239,6 +239,14 @@ func (s *NotificationSender) send(ctx context.Context, sendID, recvID string, co
 	msg.Content = content
 	msg.MsgFrom = constant.SysMsgType
 	msg.ContentType = contentType
+	// A notification conversation is reserved for the OA notification event:
+	// its send path carries its own authorization gate and refuses every other
+	// event type. A server notification about a notification conversation
+	// therefore travels as a single chat, exactly as the read receipt of
+	// MarkConversationAsRead already did.
+	if sessionType == constant.NotificationChatType {
+		sessionType = constant.SingleChatType
+	}
 	msg.SessionType = sessionType
 	if msg.SessionType == constant.ReadGroupChatType {
 		msg.GroupID = recvID

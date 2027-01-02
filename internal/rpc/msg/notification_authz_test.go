@@ -80,6 +80,7 @@ func TestNotificationSendRequiresTheAuthenticatedSubjectToBeTheSender(t *testing
 		{"an administrator naming a notification account", "imAdmin", "notify"},
 		{"no authenticated subject", "", "notify"},
 		{"no sender", "notify", ""},
+		{"no subject and no sender", "", ""},
 	}
 	for _, c := range cases {
 		data := notificationData()
