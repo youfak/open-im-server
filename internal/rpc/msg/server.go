@@ -36,6 +36,7 @@ import (
 	pbattachment "github.com/openimsdk/protocol/attachment"
 	"github.com/openimsdk/protocol/constant"
 	"github.com/openimsdk/protocol/conversation"
+	pblifecycle "github.com/openimsdk/protocol/lifecycle"
 	"github.com/openimsdk/protocol/msg"
 	"github.com/openimsdk/protocol/sdkws"
 	"github.com/openimsdk/tools/discovery"
@@ -62,6 +63,7 @@ type Config struct {
 // MsgServer encapsulates dependencies required for message handling.
 type msgServer struct {
 	msg.UnimplementedMsgServer
+	pblifecycle.UnimplementedLifecycleServiceServer
 	RegisterCenter         discovery.Conn                   // Service discovery registry for service registration.
 	MsgDatabase            controller.CommonMsgDatabase     // Interface for message database operations.
 	UserLocalCache         *rpccache.UserLocalCache         // Local cache for user data.
@@ -80,6 +82,12 @@ type msgServer struct {
 	// cannot read it must refuse deletions and must not serve messages it
 	// cannot check.
 	tombstones lifecycle.Store
+
+	// tombstoneAccess resolves, from server side state only, whether the
+	// authenticated caller participates in a conversation whose tombstone
+	// stream it asks for. It is never nil on a started server; a nil value
+	// refuses every pull instead of assuming membership.
+	tombstoneAccess lifecycleConversationAccess
 
 	// revokeGrants resolves the explicit grants of fine-grained
 	// administrative permissions. It denies every permission when no grant
@@ -215,10 +223,13 @@ func Start(ctx context.Context, config *Config, client discovery.SvcDiscoveryReg
 		}
 	}
 
+	s.tombstoneAccess = newLifecycleAccess(conversationClient, s.GroupLocalCache)
+
 	s.notificationSender = notification.NewNotificationSender(&config.NotificationConfig, notification.WithLocalSendMsg(s.SendMsg))
 	s.msgNotificationSender = NewMsgNotificationSender(config, notification.WithLocalSendMsg(s.SendMsg))
 
 	msg.RegisterMsgServer(server, s)
+	pblifecycle.RegisterLifecycleServiceServer(server, s)
 
 	return nil
 }

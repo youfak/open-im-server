@@ -27,6 +27,7 @@ import (
 	"github.com/openimsdk/protocol/conversation"
 	pbdevice "github.com/openimsdk/protocol/device"
 	"github.com/openimsdk/protocol/group"
+	pblifecycle "github.com/openimsdk/protocol/lifecycle"
 	"github.com/openimsdk/protocol/msg"
 	"github.com/openimsdk/protocol/relation"
 	"github.com/openimsdk/protocol/third"
@@ -219,6 +220,16 @@ func newGinRouter(ctx context.Context, client discovery.SvcDiscoveryRegistry, cf
 		attachmentRouterGroup.POST("/abort_e2ee_upload", att.AbortE2EEUpload)
 		attachmentRouterGroup.POST("/get_e2ee_attachment_url", att.GetE2EEAttachmentURL)
 		attachmentRouterGroup.POST("/list_lifecycle_events", att.ListAttachmentLifecycleEvents)
+	}
+
+	// deletion tombstone pull routing group. The routes carry no authority of
+	// their own: the token middleware authenticates the caller and the message
+	// service decides membership from server side state. No route is
+	// whitelisted, so every one of them requires a token.
+	{
+		lifecycleApi := NewLifecycleApi(pblifecycle.NewLifecycleServiceClient(msgConn))
+		lifecycleRouterGroup := r.Group("/lifecycle")
+		lifecycleRouterGroup.POST("/list_tombstones", lifecycleApi.ListTombstones)
 	}
 
 	g := NewGroupApi(group.NewGroupClient(groupConn))
