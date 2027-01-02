@@ -58,20 +58,25 @@ type notificationRevocationNotifier struct {
 	sender *notification.NotificationSender
 }
 
-// newNotificationRevocationNotifier builds the notifier that goes through the
-// message service.
-func newNotificationRevocationNotifier(client *rpcli.MsgClient) RevocationNotifier {
-	sender := notification.NewNotificationSender(
-		// Only the device revocation content type is ever sent through this
-		// sender, and the configuration of that content type is hard-coded in
-		// the sender like the configuration of the other message
-		// notifications, so no deployment notification configuration is read
-		// here.
+// newNotificationSender builds the sender that hands a notification of this
+// module to the message service.
+//
+// Only the device revocation content type is ever sent through it, and the
+// configuration of that content type is hard-coded in the sender like the
+// configuration of the other message notifications, so no deployment
+// notification configuration is read here.
+func newNotificationSender(client *rpcli.MsgClient) *notification.NotificationSender {
+	return notification.NewNotificationSender(
 		&config.Notification{},
 		notification.WithRpcClient(func(ctx context.Context, req *msg.SendMsgReq) (*msg.SendMsgResp, error) {
 			return client.SendMsg(ctx, req)
 		}),
 	)
+}
+
+// newNotificationRevocationNotifier builds the notifier that goes through the
+// message service.
+func newNotificationRevocationNotifier(sender *notification.NotificationSender) RevocationNotifier {
 	return notificationRevocationNotifier{sender: sender}
 }
 

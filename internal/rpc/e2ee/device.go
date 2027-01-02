@@ -85,6 +85,10 @@ type deviceServer struct {
 	// It is a trigger only and is never allowed to fail a revocation that was
 	// already applied and whose evidence was already written.
 	notify RevocationNotifier
+	// peerNotify tells the accounts that talk to this account that its
+	// directory changed. Like notify it is a trigger only and is never allowed
+	// to fail a revocation that was already applied.
+	peerNotify PeerDirectoryNotifier
 	// dirKey signs directory checkpoints. It is the independent server
 	// directory signing key and must never be a user device key, the JWT
 	// secret or a TLS key.
@@ -838,6 +842,19 @@ func (s *deviceServer) RevokeDevice(ctx context.Context, req *pbdevice.RevokeDev
 		if err := s.notify.NotifyDeviceRevocation(ctx, userID, notices); err != nil {
 			log.ZWarn(ctx, "the devices of the account could not be told that its directory changed; they fall back to the reconnect trigger and the periodic reconciliation",
 				err, "userID", userID, "notices", len(notices))
+		}
+	}
+
+	// The accounts that talk to this one are told after its own devices, for
+	// the same reason and with the same rule: the trigger follows the
+	// evidence, an operation that changed nothing announces nothing, and a
+	// trigger that cannot be handed over never undoes a revocation that
+	// already took effect. A peer that is not told still reads the
+	// authoritative directory before every message it sends or accepts.
+	if len(notices) > 0 && s.peerNotify != nil {
+		if err := s.peerNotify.NotifyPeerDirectoryChange(ctx, userID); err != nil {
+			log.ZWarn(ctx, "the peers of the account could not be told that its directory changed; their devices fall back to the directory read they make for every message",
+				err, "userID", userID)
 		}
 	}
 

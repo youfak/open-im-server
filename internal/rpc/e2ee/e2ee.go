@@ -39,6 +39,7 @@ import (
 	"github.com/openimsdk/open-im-server/v3/internal/e2eestore"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
 	"github.com/openimsdk/open-im-server/v3/pkg/dbbuild"
+	"github.com/openimsdk/open-im-server/v3/pkg/notification"
 	"github.com/openimsdk/open-im-server/v3/pkg/rpcli"
 	"github.com/openimsdk/open-im-server/v3/version"
 	"github.com/openimsdk/tools/discovery"
@@ -81,6 +82,12 @@ type Config struct {
 	// effect and its evidence is still written, but the devices learn of it
 	// only when they reconnect and on the periodic round.
 	RevocationNotifier RevocationNotifier
+	// PeerDirectoryNotifier tells the accounts that talk to an account that
+	// its device directory changed. A deployment leaves it nil and lets Start
+	// build the one that goes through the conversation and message services;
+	// without it a revocation still takes effect, but a peer learns of the
+	// change only from the directory read its devices make for every message.
+	PeerDirectoryNotifier PeerDirectoryNotifier
 	// Now returns Unix milliseconds. It exists so tests can pin time.
 	Now func() int64
 	// Members resolves the devices of a conversation for capability
@@ -230,8 +237,10 @@ func Start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegist
 			}
 		}
 
-		notifier := cfg.RevocationNotifier
-		if notifier == nil && client != nil && cfg.Discovery.RpcService.Msg != "" {
+		// One sender serves both triggers of this module, so a deployment
+		// that offers them runs one queue and not two.
+		var sender *notification.NotificationSender
+		if client != nil && cfg.Discovery.RpcService.Msg != "" {
 			conn, err := client.GetConn(ctx, cfg.Discovery.RpcService.Msg)
 			if err != nil {
 				// The revocation still holds without the trigger: the evidence is
@@ -239,19 +248,40 @@ func Start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegist
 				// the change when they reconnect and on the periodic round.
 				log.ZWarn(ctx, "msg service unavailable; the devices of an account learn of a revocation when they reconnect and on the periodic reconciliation", err)
 			} else {
-				notifier = newNotificationRevocationNotifier(rpcli.NewMsgClient(conn))
+				sender = newNotificationSender(rpcli.NewMsgClient(conn))
+			}
+		}
+
+		notifier := cfg.RevocationNotifier
+		if notifier == nil && sender != nil {
+			notifier = newNotificationRevocationNotifier(sender)
+		}
+
+		// The peers are told only when both services are reachable: without
+		// the conversation service the accounts that talk to this one cannot
+		// be listed, and telling nobody is not the same as telling the wrong
+		// accounts.
+		peerNotifier := cfg.PeerDirectoryNotifier
+		if peerNotifier == nil && sender != nil && client != nil && cfg.Discovery.RpcService.Conversation != "" {
+			conn, err := client.GetConn(ctx, cfg.Discovery.RpcService.Conversation)
+			if err != nil {
+				log.ZWarn(ctx, "conversation service unavailable; the peers of an account are not told that its directory changed and learn of it from the directory read their devices make for every message", err)
+			} else {
+				peerNotifier = newNotificationPeerDirectoryNotifier(sender,
+					conversationPeerLister{client: rpcli.NewConversationClient(conn)})
 			}
 		}
 
 		pbdevice.RegisterDeviceServiceServer(server, &deviceServer{
-			config:   cfg,
-			store:    store,
-			now:      cfg.Now,
-			kick:     tokenKicker,
-			push:     pushInvalidator,
-			notify:   notifier,
-			dirKey:   dirKey,
-			dirKeyID: keyID,
+			config:     cfg,
+			store:      store,
+			now:        cfg.Now,
+			kick:       tokenKicker,
+			push:       pushInvalidator,
+			notify:     notifier,
+			peerNotify: peerNotifier,
+			dirKey:     dirKey,
+			dirKeyID:   keyID,
 		})
 		deviceService = "registered"
 	}
