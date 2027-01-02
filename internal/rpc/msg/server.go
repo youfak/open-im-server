@@ -16,6 +16,7 @@ package msg
 
 import (
 	"context"
+	"time"
 
 	"google.golang.org/grpc"
 
@@ -32,11 +33,13 @@ import (
 	"github.com/openimsdk/open-im-server/v3/pkg/common/webhook"
 	"github.com/openimsdk/open-im-server/v3/pkg/notification"
 	"github.com/openimsdk/open-im-server/v3/pkg/rpccache"
+	pbattachment "github.com/openimsdk/protocol/attachment"
 	"github.com/openimsdk/protocol/constant"
 	"github.com/openimsdk/protocol/conversation"
 	"github.com/openimsdk/protocol/msg"
 	"github.com/openimsdk/protocol/sdkws"
 	"github.com/openimsdk/tools/discovery"
+	"github.com/openimsdk/tools/log"
 )
 
 type MessageInterceptorFunc func(ctx context.Context, globalConfig *Config, req *msg.SendMsgReq) (*sdkws.MsgData, error)
@@ -93,6 +96,11 @@ type msgServer struct {
 	// controlLedger remembers the control messages of a group that reached
 	// the queue, so a sender that retries one does not deliver it twice.
 	controlLedger controlIdempotencyLedger
+
+	// attachmentBinder binds the encrypted attachment objects a message
+	// carries. It is nil when the attachment domain cannot be reached, and a
+	// message that carries an attachment is then refused.
+	attachmentBinder AttachmentBinder
 }
 
 func (m *msgServer) addInterceptorHandler(interceptorFunc ...MessageInterceptorFunc) {
@@ -189,6 +197,22 @@ func Start(ctx context.Context, config *Config, client discovery.SvcDiscoveryReg
 		executionGate:          executionGate,
 		adminUserIDs:           config.Share.IMAdminUser.UserIDs,
 		controlLedger:          newRedisControlIdempotencyLedger(rdb),
+	}
+
+	// The attachment domain is optional: a deployment that does not offer
+	// encrypted attachments must keep serving every other message. A missing
+	// connection therefore only refuses the messages that carry an attachment,
+	// and the lookup is bounded so an unreachable domain cannot hold the
+	// start-up of the message service.
+	if name := config.Discovery.RpcService.E2EE; name != "" {
+		connCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		e2eeConn, connErr := client.GetConn(connCtx, name)
+		cancel()
+		if connErr != nil {
+			log.ZWarn(ctx, "the attachment domain is unreachable; a message that carries an encrypted attachment will be refused", connErr)
+		} else {
+			s.attachmentBinder = NewAttachmentBinder(pbattachment.NewAttachmentServiceClient(e2eeConn))
+		}
 	}
 
 	s.notificationSender = notification.NewNotificationSender(&config.NotificationConfig, notification.WithLocalSendMsg(s.SendMsg))

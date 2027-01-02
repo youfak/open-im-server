@@ -189,6 +189,11 @@ func (m *msgServer) sendMsgNotification(ctx context.Context, req *pbmsg.SendMsgR
 	if err := m.authorizeNotificationSend(ctx, req.MsgData); err != nil {
 		return nil, err
 	}
+	// A notification conversation carries no attachment: this refuses one
+	// that tries to.
+	if err := m.bindMessageAttachments(ctx, req.MsgData); err != nil {
+		return nil, err
+	}
 	if err := m.MsgDatabase.MsgToMQ(ctx, conversationutil.GenConversationUniqueKeyForSingle(req.MsgData.SendID, req.MsgData.RecvID), req.MsgData); err != nil {
 		return nil, err
 	}
@@ -217,6 +222,13 @@ func (m *msgServer) sendMsgSingleChat(ctx context.Context, req *pbmsg.SendMsgReq
 		return nil, errs.ErrArgs.WrapMsg("message is not sent")
 	} else {
 		if err := m.webhookBeforeMsgModify(ctx, &m.config.WebhooksConfig.BeforeMsgModify, req, before); err != nil {
+			return nil, err
+		}
+		// The attachment objects are bound after the last webhook that may
+		// still change the message and before it reaches the queue, so the
+		// references describe exactly the message that is delivered.
+		if err := m.bindMessageAttachments(ctx, req.MsgData); err != nil {
+			prommetrics.SingleChatMsgProcessFailedCounter.Inc()
 			return nil, err
 		}
 		if err := m.MsgDatabase.MsgToMQ(ctx, conversationutil.GenConversationUniqueKeyForSingle(req.MsgData.SendID, req.MsgData.RecvID), req.MsgData); err != nil {

@@ -28,6 +28,7 @@ import (
 	"github.com/openimsdk/open-im-server/v3/internal/msggateway"
 	"github.com/openimsdk/open-im-server/v3/internal/msgtransfer"
 	"github.com/openimsdk/open-im-server/v3/internal/push"
+	"github.com/openimsdk/open-im-server/v3/internal/rpc/attachment"
 	"github.com/openimsdk/open-im-server/v3/internal/rpc/auth"
 	"github.com/openimsdk/open-im-server/v3/internal/rpc/conversation"
 	"github.com/openimsdk/open-im-server/v3/internal/rpc/e2ee"
@@ -39,6 +40,7 @@ import (
 	"github.com/openimsdk/open-im-server/v3/internal/tools/cron"
 	"github.com/openimsdk/open-im-server/v3/internal/webhookupgrade"
 	"github.com/openimsdk/open-im-server/v3/pkg/authverify"
+	commoncmd "github.com/openimsdk/open-im-server/v3/pkg/common/cmd"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/config"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/prommetrics"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/storage/cache/redis"
@@ -126,24 +128,56 @@ type e2eeStandaloneConfig struct {
 // misconfiguration refuses to start, exactly as it does in the separate
 // openim-rpc-e2ee process.
 //
-// The attachment domain is not mounted here: it needs an object storage
-// engine, and a key domain that is unavailable must never be the reason an
-// encrypted conversation goes down (ADR 0010).
+// The attachment domain is mounted right after the key domain, and it can
+// never fail this function: it needs an object storage engine and a group
+// membership lookup, and a key domain that is unavailable must never be the
+// reason an encrypted conversation goes down (ADR 0010). A deployment whose
+// attachment configuration is incomplete therefore registers no attachment
+// service, and a caller receives UNIMPLEMENTED instead of a success that
+// would imply the operation happened.
 func startE2EE(cmd *cmds, client discovery.SvcDiscoveryRegistry, server grpc.ServiceRegistrar) func(ctx context.Context) error {
 	return func(ctx context.Context) error {
 		var conf e2eeStandaloneConfig
 		if err := cmd.parseConf(&conf); err != nil {
 			return err
 		}
-		return e2ee.Start(ctx, &e2ee.Config{
+		if err := e2ee.Start(ctx, &e2ee.Config{
 			RpcConfig:        conf.RpcConfig,
 			Discovery:        conf.Discovery,
 			Share:            conf.Share,
 			LocalCacheConfig: conf.LocalCacheConfig,
 			MongoConfig:      conf.MongoConfig,
 			RedisConfig:      conf.RedisConfig,
+		}, client, server); err != nil {
+			return err
+		}
+		var attConf attachmentStandaloneConfig
+		if err := cmd.parseConf(&attConf); err != nil {
+			return err
+		}
+		commoncmd.MountAttachment(ctx, &attachment.Config{
+			RpcConfig:   attConf.RpcConfig,
+			Discovery:   attConf.Discovery,
+			Share:       attConf.Share,
+			MongoConfig: attConf.MongoConfig,
+			RedisConfig: attConf.RedisConfig,
 		}, client, server)
+		return nil
 	}
+}
+
+// attachmentStandaloneConfig carries exactly the configuration documents the
+// attachment domain reads. The domain's own Config also holds runtime
+// dependencies (store, storage, manager, authorizer, group membership,
+// clock) that no configuration document provides, so the standalone entry
+// assembles the Config explicitly instead of asking parseConf to resolve
+// every field.
+type attachmentStandaloneConfig struct {
+	RpcConfig   config.Attachment
+	Discovery   config.Discovery
+	Share       config.Share
+	MongoConfig config.Mongo
+	RedisConfig config.Redis
 }
 
 func newCmds(confPath string, index int) *cmds {

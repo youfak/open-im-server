@@ -28,6 +28,13 @@ func (m *msgServer) deliverGroupMessage(ctx context.Context, data *sdkws.MsgData
 	case controlBusy:
 		return false, errControlMessageInFlight
 	}
+	// The attachment objects of the message are bound before it reaches the
+	// queue, so a recipient that receives the message can obtain a download
+	// credential for every object it carries.
+	if err := m.bindMessageAttachments(ctx, data); err != nil {
+		m.abortControlMessage(ctx, data)
+		return false, err
+	}
 	if err := m.MsgDatabase.MsgToMQ(ctx, conversationutil.GenConversationUniqueKeyForGroup(data.GroupID), data); err != nil {
 		// A control message that was not delivered must stay deliverable: the
 		// sender sends it again.

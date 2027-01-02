@@ -142,6 +142,11 @@ type Config struct {
 	// Authorizer decides message-level download access. Without it every
 	// download credential is refused.
 	Authorizer MessageAuthorizer
+	// Groups answers who may currently read a group. Without it the domain
+	// refuses to bind an object into a group conversation, and a deployment
+	// that supplies no Authorizer of its own keeps refusing every download
+	// credential instead of granting one it cannot justify.
+	Groups GroupParticipants
 	// Now returns Unix milliseconds. It exists so a test can pin time.
 	Now func() int64
 	// DeviceID returns the device of the caller. A nil one records no device.
@@ -194,6 +199,13 @@ func start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegist
 		now = func() int64 { return time.Now().UnixMilli() }
 	}
 	srv := &attachmentServer{config: cfg, now: now}
+	// A deployment that supplies the group membership but no authorizer of
+	// its own gets the production one. The configuration is completed here
+	// rather than in every entry point, so the two can never disagree about
+	// which authorizer a deployment runs.
+	if cfg.Authorizer == nil && cfg.Groups != nil {
+		cfg.Authorizer = NewMembershipAuthorizer(cfg.Groups, now)
+	}
 	if cfg.RpcConfig.Enabled {
 		if cfg.RpcConfig.MaxCiphertextLength <= 0 {
 			return errs.New("attachment is enabled but maxCiphertextLength is not positive; refusing to start").Wrap()

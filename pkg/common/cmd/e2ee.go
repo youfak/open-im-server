@@ -16,6 +16,7 @@ package cmd
 
 import (
 	"context"
+	"time"
 
 	"github.com/openimsdk/open-im-server/v3/internal/rpc/attachment"
 	"github.com/openimsdk/open-im-server/v3/internal/rpc/e2ee"
@@ -23,6 +24,7 @@ import (
 	"github.com/openimsdk/open-im-server/v3/pkg/common/startrpc"
 	"github.com/openimsdk/open-im-server/v3/pkg/common/storage/cache/redis"
 	"github.com/openimsdk/open-im-server/v3/pkg/dbbuild"
+	"github.com/openimsdk/open-im-server/v3/pkg/rpcli"
 	"github.com/openimsdk/open-im-server/v3/version"
 	"github.com/openimsdk/tools/discovery"
 	"github.com/openimsdk/tools/errs"
@@ -100,6 +102,34 @@ func (e *E2EERpcCmd) start(ctx context.Context, cfg *e2ee.Config, client discove
 	att.Share = cfg.Share
 	att.MongoConfig = cfg.MongoConfig
 	att.RedisConfig = cfg.RedisConfig
+	if MountAttachment(ctx, att, client, server) {
+		// Only a domain that was actually mounted, and that therefore enforces
+		// its own budget, may stop spending the process-wide one.
+		startrpc.ExcludeFromSharedBudget(attachment.BudgetExemptMethodPrefix())
+	}
+	return nil
+}
+
+// MountAttachment assembles and registers the attachment domain, and reports
+// whether it was registered.
+//
+// It is shared by every process that can host the domain, so the object
+// storage, the group membership and the registration can never drift apart
+// between them.
+//
+// It never fails its caller: the attachment domain must not be able to stop
+// the process it shares (ADR 0010). A domain that cannot be assembled
+// registers nothing, and a caller then receives UNIMPLEMENTED instead of a
+// success that would imply the operation happened.
+func MountAttachment(
+	ctx context.Context,
+	att *attachment.Config,
+	client discovery.SvcDiscoveryRegistry,
+	server grpc.ServiceRegistrar,
+) bool {
+	if att == nil {
+		return false
+	}
 	if att.RpcConfig.Enabled {
 		storage, err := attachmentObjectStorage(ctx, att)
 		switch {
@@ -115,13 +145,22 @@ func (e *E2EERpcCmd) start(ctx context.Context, cfg *e2ee.Config, client discove
 		default:
 			att.Storage = storage
 		}
+		// The group membership decides who may be bound and who may be
+		// granted a download credential. A domain that cannot read it keeps
+		// refusing every group binding and every download rather than
+		// authorizing on a guess.
+		if name := att.Discovery.RpcService.Group; name != "" {
+			connCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			groupConn, err := client.GetConn(connCtx, name)
+			cancel()
+			if err != nil {
+				log.ZError(ctx, "the group membership is unavailable; the attachment domain refuses every group binding and every download", err)
+			} else {
+				att.Groups = attachment.NewGroupMembership(rpcli.NewGroupClient(groupConn))
+			}
+		}
 	}
-	if attachment.Mount(ctx, att, client, server) {
-		// Only a domain that was actually mounted, and that therefore enforces
-		// its own budget, may stop spending the process-wide one.
-		startrpc.ExcludeFromSharedBudget(attachment.BudgetExemptMethodPrefix())
-	}
-	return nil
+	return attachment.Mount(ctx, att, client, server)
 }
 
 // attachmentObjectStorage builds the upload and download object storage from

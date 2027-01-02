@@ -167,6 +167,19 @@ func (s *isolatedServer) ListAttachmentLifecycleEvents(ctx context.Context, req 
 	return resp, nil
 }
 
+func (s *isolatedServer) BindE2EEAttachments(ctx context.Context, req *pbattachment.BindE2EEAttachmentsReq) (*pbattachment.BindE2EEAttachmentsResp, error) {
+	var resp *pbattachment.BindE2EEAttachmentsResp
+	err := s.guard(ctx, "BindE2EEAttachments", func(c context.Context) error {
+		var e error
+		resp, e = s.attachmentServer.BindE2EEAttachments(c, req)
+		return e
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
 // Mount registers the attachment domain inside a process that already serves
 // another domain, and reports whether it was registered.
 //
