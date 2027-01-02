@@ -81,6 +81,10 @@ type deviceServer struct {
 	// It is only called for a trust revocation, never for a plain
 	// inactivation, so the two linkages stay at different strengths.
 	push PushInvalidator
+	// notify tells the devices of the account that its directory changed.
+	// It is a trigger only and is never allowed to fail a revocation that was
+	// already applied and whose evidence was already written.
+	notify RevocationNotifier
 	// dirKey signs directory checkpoints. It is the independent server
 	// directory signing key and must never be a user device key, the JWT
 	// secret or a TLS key.
@@ -819,9 +823,26 @@ func (s *deviceServer) RevokeDevice(ctx context.Context, req *pbdevice.RevokeDev
 		}
 	}
 
+	notices := revocationNotices(record)
+
+	// The trigger follows the evidence: it is handed over only after the
+	// operation was recorded, so a device that reacts to it always finds the
+	// evidence it has to verify. An operation that changed nothing announces
+	// nothing.
+	//
+	// A trigger that cannot be handed over is recorded and never undoes a
+	// revocation that already took effect: the devices that did not get it
+	// still learn of the change when they reconnect and on the periodic
+	// round.
+	if len(notices) > 0 && s.notify != nil {
+		if err := s.notify.NotifyDeviceRevocation(ctx, userID, notices); err != nil {
+			log.ZWarn(ctx, "the devices of the account could not be told that its directory changed; they fall back to the reconnect trigger and the periodic reconciliation",
+				err, "userID", userID, "notices", len(notices))
+		}
+	}
+
 	log.ZInfo(ctx, "device revocation applied", "userID", userID, "revokedBy", revoker.DeviceID, "targets", len(targets), "revokesTrust", req.RevokesTrust)
 
-	notices := revocationNotices(record)
 	return &pbdevice.RevokeDeviceResp{Notice: operationNotice(record, notices), Notices: notices}, nil
 }
 

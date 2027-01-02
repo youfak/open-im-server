@@ -75,6 +75,12 @@ type Config struct {
 	// is keyed by (account, platform), so the invalidation is platform-scoped
 	// rather than device-scoped, which is recorded as a known gap.
 	PushInvalidator PushInvalidator
+	// RevocationNotifier tells the devices of an account that its directory
+	// changed. A deployment leaves it nil and lets Start build the one that
+	// goes through the message service; without it a revocation still takes
+	// effect and its evidence is still written, but the devices learn of it
+	// only when they reconnect and on the periodic round.
+	RevocationNotifier RevocationNotifier
 	// Now returns Unix milliseconds. It exists so tests can pin time.
 	Now func() int64
 	// Members resolves the devices of a conversation for capability
@@ -224,12 +230,26 @@ func Start(ctx context.Context, cfg *Config, client discovery.SvcDiscoveryRegist
 			}
 		}
 
+		notifier := cfg.RevocationNotifier
+		if notifier == nil && client != nil && cfg.Discovery.RpcService.Msg != "" {
+			conn, err := client.GetConn(ctx, cfg.Discovery.RpcService.Msg)
+			if err != nil {
+				// The revocation still holds without the trigger: the evidence is
+				// written and the directory advanced, and the devices learn of
+				// the change when they reconnect and on the periodic round.
+				log.ZWarn(ctx, "msg service unavailable; the devices of an account learn of a revocation when they reconnect and on the periodic reconciliation", err)
+			} else {
+				notifier = newNotificationRevocationNotifier(rpcli.NewMsgClient(conn))
+			}
+		}
+
 		pbdevice.RegisterDeviceServiceServer(server, &deviceServer{
 			config:   cfg,
 			store:    store,
 			now:      cfg.Now,
 			kick:     tokenKicker,
 			push:     pushInvalidator,
+			notify:   notifier,
 			dirKey:   dirKey,
 			dirKeyID: keyID,
 		})

@@ -79,6 +79,12 @@ func newContentTypeConf(conf *config.Notification) map[int32]config.Notification
 		constant.HasReadReceipt:            {IsSendMsg: false, ReliabilityLevel: constant.ReliableNotificationNoMsg},
 		constant.DeleteMsgsNotification:    {IsSendMsg: false, ReliabilityLevel: constant.ReliableNotificationNoMsg},
 		constant.ModifyMessageNotification: {IsSendMsg: false, ReliabilityLevel: constant.ReliableNotificationNoMsg},
+		// e2ee: a trigger that tells the devices of an account that its device
+		// directory changed. It must not produce an unread count, must not
+		// update a conversation and must not reach an offline push target, and
+		// it must stay in the history so a device that was away pulls it when
+		// it reconnects.
+		constant.DeviceRevocationNotification: {IsSendMsg: false, ReliabilityLevel: constant.ReliableNotificationNoMsg},
 	}
 }
 
@@ -125,6 +131,9 @@ func newSessionTypeConf() map[int32]int32 {
 		constant.ConversationPrivateChatNotification: constant.SingleChatType,
 		// delete
 		constant.DeleteMsgsNotification: constant.SingleChatType,
+		// e2ee: the account notifies itself, exactly like a deletion of its own
+		// messages.
+		constant.DeviceRevocationNotification: constant.SingleChatType,
 	}
 }
 
