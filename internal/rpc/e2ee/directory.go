@@ -23,6 +23,7 @@ import (
 	"github.com/openimsdk/open-im-server/v3/internal/e2eestore"
 	pbdevice "github.com/openimsdk/protocol/device"
 	"github.com/openimsdk/tools/errs"
+	"github.com/openimsdk/tools/log"
 )
 
 // signCheckpoint signs a directory checkpoint with the independent server
@@ -148,6 +149,20 @@ func (s *deviceServer) PublishDirectoryEntry(ctx context.Context, req *pbdevice.
 		return nil, errs.ErrNoPermission.WrapMsg("the directory entry signature is invalid")
 	}
 
+	// What a peer can read for this device right now, before this publish. A
+	// publish that only renews the lifetime of an entry which already
+	// publishes the same identity changes nothing a peer can see, so the
+	// peers are told only when the published view really changed.
+	//
+	// A read that fails is recorded and the publish goes on: the entry is
+	// valid on its own, and the peers that are not told still read the
+	// authoritative directory before every message they send or accept.
+	publishedIdentity, wasPublished, publishedErr := s.publishedIdentityOf(ctx, userID, entry.DeviceID)
+	if publishedErr != nil {
+		log.ZWarn(ctx, "the published directory of the account could not be read; whether this publish changed what a peer can see is unknown and no peer is told",
+			publishedErr, "userID", userID, "deviceID", entry.DeviceID)
+	}
+
 	directoryVersion, err := s.store.NextDirectoryVersion(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -182,7 +197,63 @@ func (s *deviceServer) PublishDirectoryEntry(ctx context.Context, req *pbdevice.
 		}
 		return nil, err
 	}
+
+	// A device that was not published before, and a device that now publishes
+	// another identity key, both change what every peer of this account can
+	// read. They are told, so that their devices look at the directory
+	// instead of waiting for the next message. A trigger that cannot be
+	// handed over is recorded and never fails a publish that already took
+	// effect.
+	if publishedErr == nil && s.peerNotify != nil &&
+		(!wasPublished || !equalBytes(publishedIdentity, entry.IdentityPublicKey)) {
+		if err := s.peerNotify.NotifyPeerDirectoryChange(ctx, userID); err != nil {
+			log.ZWarn(ctx, "the peers of the account could not be told that its directory changed; their devices fall back to the directory read they make for every message",
+				err, "userID", userID)
+		}
+	}
+
 	return &pbdevice.PublishDirectoryEntryResp{DirectoryVersion: directoryVersion, Sequence: sequence}, nil
+}
+
+// maxPublishedDirectoryPages bounds the pages one account is read in when the
+// published identity of one of its devices is looked up.
+const maxPublishedDirectoryPages = 32
+
+// publishedIdentityOf returns the identity public key a peer can read for one
+// device of the account right now, and whether the device is published at all.
+//
+// The store keeps one entry per device, so the entry of a device is found by
+// reading the pages of the account.
+//
+// The trust state is deliberately not consulted: what is compared is what the
+// store holds. A device whose entry never left the store but which could not
+// act for a while is therefore not announced again when it publishes, and a
+// peer that recorded it as gone is not told that it is back. That gap is
+// recorded; a peer still reads the authoritative directory before every
+// message it sends or accepts.
+func (s *deviceServer) publishedIdentityOf(ctx context.Context, userID, deviceID string) ([]byte, bool, error) {
+	var since int64
+	for page := 0; page < maxPublishedDirectoryPages; page++ {
+		entries, hasMore, err := s.store.DirectoryEntries(ctx, userID, since, maxPageLimit)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, e := range entries {
+			if e == nil {
+				continue
+			}
+			if e.Sequence > since {
+				since = e.Sequence
+			}
+			if e.DeviceID == deviceID {
+				return e.IdentityPublicKey, true, nil
+			}
+		}
+		if !hasMore {
+			return nil, false, nil
+		}
+	}
+	return nil, false, errs.ErrInternalServer.WrapMsg("the directory of the account does not fit in the page budget")
 }
 
 // directoryReadAttempts bounds how often a directory read is repeated while
