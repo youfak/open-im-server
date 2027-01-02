@@ -23,6 +23,7 @@ import (
 	"github.com/go-playground/validator/v10"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/openimsdk/protocol/constant"
 	"github.com/openimsdk/protocol/msg"
 	"github.com/openimsdk/protocol/push"
 	"github.com/openimsdk/protocol/sdkws"
@@ -155,6 +156,18 @@ func (g *GrpcHandler) SendMessage(ctx context.Context, data *Req) ([]byte, error
 
 	if err := g.validate.Struct(&msgData); err != nil {
 		return nil, errs.WrapMsg(err, "SendMessage: message data validation failed", "action", "validate", "dataType", "MsgData")
+	}
+
+	// A device revocation announcement is a trigger the server hands to the
+	// devices of an account, and it is never something a client may send.
+	// Every receiver answers it with a round of reconciliation, so one a client
+	// could forge would be a way to make other accounts spend their resources
+	// on demand. The message service cannot tell a notification the server
+	// produced from a message a client produced, so the long connection, which
+	// is the only way a client reaches the message service, refuses it here.
+	if msgData.ContentType == constant.DeviceRevocationNotification {
+		return nil, errs.ErrNoPermission.WrapMsg("a client may not send a device revocation announcement",
+			"action", "send", "dataType", "MsgData")
 	}
 
 	req := msg.SendMsgReq{MsgData: &msgData}
