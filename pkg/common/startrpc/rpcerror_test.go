@@ -805,7 +805,7 @@ func TestStartRPCOptionsInstallLocalErrorConvert(t *testing.T) {
 	}
 	src := strings.ReplaceAll(string(raw), "\r\n", "\n")
 
-	for _, forbidden := range []string{"GrpcServerErrorConvert", "GrpcClientErrorConvert"} {
+	for _, forbidden := range []string{"GrpcServerErrorConvert", "GrpcClientErrorConvert", "GrpcServerPanicCapture"} {
 		if strings.Contains(src, forbidden) {
 			t.Fatalf("start.go still references the upstream interceptor %q", forbidden)
 		}
@@ -816,7 +816,7 @@ func TestStartRPCOptionsInstallLocalErrorConvert(t *testing.T) {
 		"\n\t\tServerErrorConvert(),\n",
 		"\n\t\tServerLogger(),\n",
 		"\n\t\tgrpcsrv.GrpcServerRequestValidate(),\n",
-		"\n\t\tgrpcsrv.GrpcServerPanicCapture(),\n",
+		"\n\t\tServerPanicCapture(),\n",
 	}
 	clientChain := []string{
 		"\n\t\tClientLogger(),\n",

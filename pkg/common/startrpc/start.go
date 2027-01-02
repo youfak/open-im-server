@@ -67,7 +67,7 @@ func Start[T any](ctx context.Context, disc *conf.Discovery, circuitBreakerConfi
 		ServerErrorConvert(),
 		ServerLogger(),
 		grpcsrv.GrpcServerRequestValidate(),
-		grpcsrv.GrpcServerPanicCapture(),
+		ServerPanicCapture(),
 	)
 	if shareConfig != nil && len(shareConfig.IMAdminUser.UserIDs) > 0 {
 		options = append(options, grpcServerIMAdminUserID(shareConfig.IMAdminUser.UserIDs))
