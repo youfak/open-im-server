@@ -679,6 +679,62 @@ func TestRotateKeysRequiresTheCurrentKeyAndAdvancesTheVersion(t *testing.T) {
 	}
 }
 
+// TestRotateKeysRetiresTheKeyPackagesOfTheRetiredKey pins that a rotation
+// takes the key packages of the retired key out of the inventory.
+//
+// A peer verifies a key package with the signing key of the directory entry of
+// the target device. After a rotation that entry carries the new key, so a
+// package signed by the retired key can no longer be verified by anyone: it
+// must never be handed out, and the device replenishes its inventory with the
+// new key instead.
+func TestRotateKeysRetiresTheKeyPackagesOfTheRetiredKey(t *testing.T) {
+	env := newTestEnv(t)
+	owner := newTestDevice(t, "user-1", "device-1", 1)
+	peer := newTestDevice(t, "user-2", "device-2", 2)
+	env.register(t, owner, "op-1")
+	env.register(t, peer, "op-2")
+
+	if _, err := env.upload(t, owner, "op-3",
+		env.signedPackage(t, owner, "op-3", "kp-1", true, bytesOf(0x11, 32), env.now+60000),
+		env.signedPackage(t, owner, "op-3", "kp-2", true, bytesOf(0x12, 32), env.now+60000),
+	); err != nil {
+		t.Fatalf("UploadKeyPackages: %v", err)
+	}
+
+	newSigning := bytesOf(0x77, ed25519.PublicKeySize)
+	newIdentity := bytesOf(0x78, 32)
+	newMLS := bytesOf(0x79, 32)
+	input, err := e2eesig.RotateSigningInput(env.header(owner.userID, "op-4"),
+		owner.deviceID, 1, 2, newSigning, newIdentity, newMLS)
+	if err != nil {
+		t.Fatalf("build input: %v", err)
+	}
+	if _, err := env.server.RotateDeviceKeys(ctxFor(owner.userID), &pbdevice.RotateDeviceKeysReq{
+		DeviceID:                 owner.deviceID,
+		NewSigningPublicKey:      newSigning,
+		NewIdentityPublicKey:     newIdentity,
+		NewMLSSignaturePublicKey: newMLS,
+		OldKeyVersion:            1,
+		NewKeyVersion:            2,
+		RotationSignature:        ed25519.Sign(owner.signingKey, input),
+		SignatureAlgorithm:       pbdevice.SignatureAlgorithm_SIGNATURE_ALGORITHM_ED25519,
+		SignatureInputVersion:    e2eesig.SignatureInputVersion,
+		OperationID:              "op-4",
+		IssuedAt:                 env.now,
+		ExpiresAt:                env.now + 60000,
+	}); err != nil {
+		t.Fatalf("RotateDeviceKeys: %v", err)
+	}
+
+	fetched, err := env.fetch(t, peer, "user-1", "device-1", "op-5", true)
+	if err != nil {
+		t.Fatalf("FetchKeyPackage: %v", err)
+	}
+	if !fetched.Exhausted {
+		t.Fatalf("a package of the retired key was handed out: %+v", fetched.KeyPackage)
+	}
+}
+
 // ---- directory ----
 
 func (e *testEnv) publish(t *testing.T, d *testDevice, operationID string, mutate func(*pbdevice.PublicKeyDirectoryEntry)) (*pbdevice.PublishDirectoryEntryResp, error) {

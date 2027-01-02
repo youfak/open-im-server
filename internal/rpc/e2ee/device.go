@@ -917,6 +917,14 @@ func (s *deviceServer) RotateDeviceKeys(ctx context.Context, req *pbdevice.Rotat
 	if err := s.store.UpdateDevice(ctx, device); err != nil {
 		return nil, err
 	}
+	// The key packages of this device were signed by the key that is retired
+	// now. A peer verifies a package with the signing key of the directory
+	// entry of the target device, so material of a retired key can never be
+	// verified again: it leaves circulation together with the key, and the
+	// device replenishes its inventory with the new one.
+	if err := s.store.DeleteKeyPackages(ctx, userID, req.DeviceID); err != nil {
+		return nil, err
+	}
 	directoryVersion, err := s.store.NextDirectoryVersion(ctx, userID)
 	if err != nil {
 		return nil, err
