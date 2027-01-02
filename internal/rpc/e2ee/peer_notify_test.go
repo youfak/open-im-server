@@ -278,6 +278,12 @@ func TestAFailingPeerTriggerNeverFailsAnAppliedRevocation(t *testing.T) {
 	if _, err := env.revoke(t, owner, second.deviceID, "lost", true, "op-revoke"); err != nil {
 		t.Fatalf("a peer trigger that cannot be delivered must not fail the revocation: %v", err)
 	}
+	// The trigger must have been attempted: a test that only pins that the
+	// revocation survives would still pass when no trigger is handed over at
+	// all.
+	if calls := peers.snapshot(); len(calls) != 1 || calls[0] != owner.userID {
+		t.Fatalf("peer triggers = %v, want exactly one attempt for %q", calls, owner.userID)
+	}
 	device, err := env.store.GetDevice(context.Background(), owner.userID, second.deviceID)
 	if err != nil {
 		t.Fatalf("GetDevice: %v", err)
