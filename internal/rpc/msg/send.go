@@ -183,6 +183,12 @@ func (m *msgServer) setConversationAtInfo(nctx context.Context, msg *sdkws.MsgDa
 }
 
 func (m *msgServer) sendMsgNotification(ctx context.Context, req *pbmsg.SendMsgReq, before **sdkws.MsgData) (resp *pbmsg.SendMsgResp, err error) {
+	// A notification conversation skips the ordinary send authorization, so it
+	// carries its own gate. It runs before the queue: a refused notification
+	// is never delivered.
+	if err := m.authorizeNotificationSend(ctx, req.MsgData); err != nil {
+		return nil, err
+	}
 	if err := m.MsgDatabase.MsgToMQ(ctx, conversationutil.GenConversationUniqueKeyForSingle(req.MsgData.SendID, req.MsgData.RecvID), req.MsgData); err != nil {
 		return nil, err
 	}
