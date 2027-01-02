@@ -40,6 +40,9 @@ type Memory struct {
 	packages   map[string]*KeyPackage
 	// capabilities holds the last accepted declaration of each device.
 	capabilities map[string]*CapabilityRecord
+	// revocations holds the evidence of every revocation operation of an
+	// account, one record per directory version.
+	revocations map[string][]*Revocation
 	// claims maps a claim identity to what that claim took, so a retried
 	// operation returns the same package instead of consuming a second one.
 	claims map[string]claimRecord
@@ -59,6 +62,7 @@ func NewMemory() *Memory {
 		logins:       make(map[string][]*LoginRecord),
 		packages:     make(map[string]*KeyPackage),
 		capabilities: make(map[string]*CapabilityRecord),
+		revocations:  make(map[string][]*Revocation),
 		claims:       make(map[string]claimRecord),
 	}
 }
@@ -264,6 +268,53 @@ func (m *Memory) ListTrustRecords(ctx context.Context, userID string) ([]*TrustR
 		return out[i].Version < out[j].Version
 	})
 	return out, nil
+}
+
+func cloneRevocation(r *Revocation) *Revocation {
+	if r == nil {
+		return nil
+	}
+	c := *r
+	c.Signature = append([]byte(nil), r.Signature...)
+	c.Targets = append([]RevocationTarget(nil), r.Targets...)
+	return &c
+}
+
+func (m *Memory) AppendRevocation(ctx context.Context, r *Revocation) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for _, existing := range m.revocations[r.UserID] {
+		if existing.DirectoryVersion == r.DirectoryVersion {
+			// One directory version belongs to exactly one operation; a second
+			// record for it would let a reader see two different stories about
+			// the same revocation.
+			return ErrDuplicate
+		}
+	}
+	m.revocations[r.UserID] = append(m.revocations[r.UserID], cloneRevocation(r))
+	return nil
+}
+
+func (m *Memory) Revocations(ctx context.Context, userID string, sinceDirectoryVersion int64, limit int) ([]*Revocation, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	records := append([]*Revocation(nil), m.revocations[userID]...)
+	sort.Slice(records, func(i, j int) bool {
+		return records[i].DirectoryVersion < records[j].DirectoryVersion
+	})
+	var out []*Revocation
+	for _, r := range records {
+		if r.DirectoryVersion <= sinceDirectoryVersion {
+			continue
+		}
+		if limit > 0 && len(out) >= limit {
+			return out, true, nil
+		}
+		out = append(out, cloneRevocation(r))
+	}
+	return out, false, nil
 }
 
 func (m *Memory) InsertChallenge(ctx context.Context, c *Challenge) error {

@@ -38,6 +38,7 @@ const (
 	loginRecordCollectionName  = "e2ee_device_login_record"
 	keyPackageCollectionName   = "e2ee_key_package"
 	capabilityCollectionName   = "e2ee_device_capability"
+	revocationCollectionName   = "e2ee_device_revocation"
 	sequenceCollectionName     = "e2ee_sequence"
 
 	globalSequenceID = "global"
@@ -86,6 +87,32 @@ type trustRecordDoc struct {
 	EvidenceSignature     []byte     `bson:"evidence_signature"`
 	SignatureAlgorithm    int32      `bson:"signature_algorithm"`
 	SignatureInputVersion string     `bson:"signature_input_version"`
+}
+
+type revocationTargetDoc struct {
+	DeviceID     string `bson:"device_id"`
+	TrustVersion int64  `bson:"trust_version"`
+}
+
+type revocationDoc struct {
+	UserID                   string                `bson:"user_id"`
+	DirectoryVersion         int64                 `bson:"directory_version"`
+	RevokedByDeviceID        string                `bson:"revoked_by_device_id"`
+	AuthorizingKeyVersion    int64                 `bson:"authorizing_key_version"`
+	SignedTargetDeviceID     string                `bson:"signed_target_device_id"`
+	Reason                   string                `bson:"reason"`
+	RevokedAt                int64                 `bson:"revoked_at"`
+	RevokeAllOtherDevices    bool                  `bson:"revoke_all_other_devices"`
+	RevokesTrust             bool                  `bson:"revokes_trust"`
+	ExpectedDirectoryVersion int64                 `bson:"expected_directory_version"`
+	Signature                []byte                `bson:"signature"`
+	SignatureAlgorithm       int32                 `bson:"signature_algorithm"`
+	SignatureInputVersion    string                `bson:"signature_input_version"`
+	TenantID                 string                `bson:"tenant_id"`
+	OperationID              string                `bson:"operation_id"`
+	IssuedAt                 int64                 `bson:"issued_at"`
+	ExpiresAt                int64                 `bson:"expires_at"`
+	Targets                  []revocationTargetDoc `bson:"targets"`
 }
 
 type challengeDoc struct {
@@ -221,6 +248,7 @@ type Mongo struct {
 	loginRecords  *mongo.Collection
 	keyPackages   *mongo.Collection
 	capabilities  *mongo.Collection
+	revocations   *mongo.Collection
 	sequences     *mongo.Collection
 }
 
@@ -242,6 +270,7 @@ func NewMongo(db *mongo.Database) (*Mongo, error) {
 		loginRecords:  db.Collection(loginRecordCollectionName),
 		keyPackages:   db.Collection(keyPackageCollectionName),
 		capabilities:  db.Collection(capabilityCollectionName),
+		revocations:   db.Collection(revocationCollectionName),
 		sequences:     db.Collection(sequenceCollectionName),
 	}
 	ctx := context.Background()
@@ -333,6 +362,17 @@ func NewMongo(db *mongo.Database) (*Mongo, error) {
 				{Key: "claimed_by_operation_id", Value: 1},
 				{Key: "expires_at", Value: 1},
 			},
+		},
+	); err != nil {
+		return nil, err
+	}
+	if err := createIndexes(ctx, m.revocations,
+		// One operation per directory version: a second record for the same
+		// version would give a reader two different stories about one
+		// revocation.
+		mongo.IndexModel{
+			Keys:    bson.D{{Key: "user_id", Value: 1}, {Key: "directory_version", Value: 1}},
+			Options: options.Index().SetUnique(true),
 		},
 	); err != nil {
 		return nil, err
@@ -441,6 +481,98 @@ func docToTrust(r *trustRecordDoc) *TrustRecord {
 		SignatureAlgorithm:    r.SignatureAlgorithm,
 		SignatureInputVersion: r.SignatureInputVersion,
 	}
+}
+
+func revocationToDoc(r *Revocation) revocationDoc {
+	targets := make([]revocationTargetDoc, 0, len(r.Targets))
+	for _, t := range r.Targets {
+		targets = append(targets, revocationTargetDoc{DeviceID: t.DeviceID, TrustVersion: t.TrustVersion})
+	}
+	return revocationDoc{
+		UserID:                   r.UserID,
+		DirectoryVersion:         r.DirectoryVersion,
+		RevokedByDeviceID:        r.RevokedByDeviceID,
+		AuthorizingKeyVersion:    r.AuthorizingKeyVersion,
+		SignedTargetDeviceID:     r.SignedTargetDeviceID,
+		Reason:                   r.Reason,
+		RevokedAt:                r.RevokedAt,
+		RevokeAllOtherDevices:    r.RevokeAllOtherDevices,
+		RevokesTrust:             r.RevokesTrust,
+		ExpectedDirectoryVersion: r.ExpectedDirectoryVersion,
+		Signature:                r.Signature,
+		SignatureAlgorithm:       r.SignatureAlgorithm,
+		SignatureInputVersion:    r.SignatureInputVersion,
+		TenantID:                 r.TenantID,
+		OperationID:              r.OperationID,
+		IssuedAt:                 r.IssuedAt,
+		ExpiresAt:                r.ExpiresAt,
+		Targets:                  targets,
+	}
+}
+
+func docToRevocation(d *revocationDoc) *Revocation {
+	targets := make([]RevocationTarget, 0, len(d.Targets))
+	for _, t := range d.Targets {
+		targets = append(targets, RevocationTarget{DeviceID: t.DeviceID, TrustVersion: t.TrustVersion})
+	}
+	return &Revocation{
+		UserID:                   d.UserID,
+		DirectoryVersion:         d.DirectoryVersion,
+		RevokedByDeviceID:        d.RevokedByDeviceID,
+		AuthorizingKeyVersion:    d.AuthorizingKeyVersion,
+		SignedTargetDeviceID:     d.SignedTargetDeviceID,
+		Reason:                   d.Reason,
+		RevokedAt:                d.RevokedAt,
+		RevokeAllOtherDevices:    d.RevokeAllOtherDevices,
+		RevokesTrust:             d.RevokesTrust,
+		ExpectedDirectoryVersion: d.ExpectedDirectoryVersion,
+		Signature:                append([]byte(nil), d.Signature...),
+		SignatureAlgorithm:       d.SignatureAlgorithm,
+		SignatureInputVersion:    d.SignatureInputVersion,
+		TenantID:                 d.TenantID,
+		OperationID:              d.OperationID,
+		IssuedAt:                 d.IssuedAt,
+		ExpiresAt:                d.ExpiresAt,
+		Targets:                  targets,
+	}
+}
+
+func (m *Mongo) AppendRevocation(ctx context.Context, r *Revocation) error {
+	if err := mongoutil.InsertOne(ctx, m.revocations, revocationToDoc(r)); err != nil {
+		if isDuplicateKeyError(err) {
+			return ErrDuplicate
+		}
+		return wrapStoreError("append revocation", err)
+	}
+	return nil
+}
+
+func (m *Mongo) Revocations(ctx context.Context, userID string, sinceDirectoryVersion int64, limit int) ([]*Revocation, bool, error) {
+	filter := bson.M{
+		"user_id":           userID,
+		"directory_version": bson.M{"$gt": sinceDirectoryVersion},
+	}
+	opt := options.Find().SetSort(bson.D{{Key: "directory_version", Value: 1}})
+	if limit > 0 {
+		opt.SetLimit(int64(limit) + 1)
+	}
+	docs, err := mongoutil.Find[*revocationDoc](ctx, m.revocations, filter, opt)
+	if err != nil {
+		return nil, false, wrapStoreError("list revocations", err)
+	}
+	hasMore := false
+	if limit > 0 && len(docs) > limit {
+		docs = docs[:limit]
+		hasMore = true
+	}
+	if len(docs) == 0 {
+		return nil, false, nil
+	}
+	out := make([]*Revocation, 0, len(docs))
+	for _, doc := range docs {
+		out = append(out, docToRevocation(doc))
+	}
+	return out, hasMore, nil
 }
 
 func challengeToDoc(c *Challenge) challengeDoc {

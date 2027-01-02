@@ -601,6 +601,12 @@ func (s *deviceServer) RevokeDevice(ctx context.Context, req *pbdevice.RevokeDev
 	if req.DeviceID == "" || req.AuthorizingDeviceID == "" {
 		return nil, errs.ErrArgs.WrapMsg("deviceID and authorizingDeviceID are required")
 	}
+	if len(req.Reason) > maxRevocationReasonBytes {
+		// The reason is signed and handed to every reader of the evidence, so
+		// it must stay short.
+		return nil, errs.ErrArgs.WrapMsg("the revocation reason is too long",
+			"bytes", len(req.Reason), "limit", maxRevocationReasonBytes)
+	}
 	if err := requireEd25519(req.SignatureAlgorithm, req.SignatureInputVersion); err != nil {
 		return nil, err
 	}
@@ -672,7 +678,7 @@ func (s *deviceServer) RevokeDevice(ctx context.Context, req *pbdevice.RevokeDev
 		newState = e2eestore.TrustStateRevoked
 	}
 
-	var lastVersion int64
+	var changed []e2eestore.RevocationTarget
 	for _, target := range targets {
 		if target.TrustState.IsTerminal() {
 			continue
@@ -716,7 +722,10 @@ func (s *deviceServer) RevokeDevice(ctx context.Context, req *pbdevice.RevokeDev
 		}); err != nil {
 			return nil, err
 		}
-		lastVersion = target.TrustVersion
+		changed = append(changed, e2eestore.RevocationTarget{
+			DeviceID:     target.DeviceID,
+			TrustVersion: target.TrustVersion,
+		})
 
 		// The key material of a revoked device leaves circulation with it: a
 		// peer must never be able to start a session with a credential that
@@ -778,22 +787,42 @@ func (s *deviceServer) RevokeDevice(ctx context.Context, req *pbdevice.RevokeDev
 	if err != nil {
 		return nil, err
 	}
+
+	sortRevocationTargets(changed)
+	record := &e2eestore.Revocation{
+		UserID:                   userID,
+		DirectoryVersion:         directoryVersion,
+		RevokedByDeviceID:        revoker.DeviceID,
+		AuthorizingKeyVersion:    revoker.KeyVersion,
+		SignedTargetDeviceID:     req.DeviceID,
+		Reason:                   req.Reason,
+		RevokedAt:                now,
+		RevokeAllOtherDevices:    req.RevokeAllOtherDevices,
+		RevokesTrust:             req.RevokesTrust,
+		ExpectedDirectoryVersion: req.ExpectedDirectoryVersion,
+		Signature:                req.RevocationSignature,
+		SignatureAlgorithm:       int32(req.SignatureAlgorithm),
+		SignatureInputVersion:    req.SignatureInputVersion,
+		TenantID:                 s.tenantID(),
+		OperationID:              req.OperationID,
+		IssuedAt:                 req.IssuedAt,
+		ExpiresAt:                req.ExpiresAt,
+		Targets:                  changed,
+	}
+
+	// The evidence is written only for devices whose state actually changed,
+	// and only after the change: an operation that failed half way must never
+	// leave proof of a revocation that did not happen.
+	if len(changed) > 0 {
+		if err := s.store.AppendRevocation(ctx, record); err != nil {
+			return nil, err
+		}
+	}
+
 	log.ZInfo(ctx, "device revocation applied", "userID", userID, "revokedBy", revoker.DeviceID, "targets", len(targets), "revokesTrust", req.RevokesTrust)
 
-	return &pbdevice.RevokeDeviceResp{Notice: &pbdevice.DeviceRevocationNotice{
-		UserID:                userID,
-		DeviceID:              req.DeviceID,
-		RevokedAt:             now,
-		Reason:                req.Reason,
-		TrustVersion:          lastVersion,
-		RevokeAllOtherDevices: req.RevokeAllOtherDevices,
-		RevokesTrust:          req.RevokesTrust,
-		DirectoryVersion:      directoryVersion,
-		RevokedByDeviceID:     revoker.DeviceID,
-		RevocationSignature:   req.RevocationSignature,
-		SignatureAlgorithm:    req.SignatureAlgorithm,
-		SignatureInputVersion: req.SignatureInputVersion,
-	}}, nil
+	notices := revocationNotices(record)
+	return &pbdevice.RevokeDeviceResp{Notice: operationNotice(record, notices), Notices: notices}, nil
 }
 
 // RotateDeviceKeys rotates the caller's own key material.

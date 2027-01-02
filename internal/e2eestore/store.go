@@ -141,6 +141,50 @@ type TrustRecord struct {
 	SignatureInputVersion string
 }
 
+// RevocationTarget is one device a revocation operation actually changed.
+type RevocationTarget struct {
+	DeviceID     string
+	TrustVersion int64
+}
+
+// Revocation is the signed evidence of one revocation operation.
+//
+// It is stored per operation, not per device: one operation reserves one
+// directory version and writes one record, so a reader never observes half of
+// an operation. Everything a verifier needs to rebuild the signed bytes is
+// here; nothing in it is secret, but the reason is handed to every reader,
+// which is why the server bounds its length.
+type Revocation struct {
+	UserID string
+	// DirectoryVersion reserved for this operation.
+	DirectoryVersion int64
+
+	// The device that signed the revocation and the key version it signed with.
+	RevokedByDeviceID     string
+	AuthorizingKeyVersion int64
+	// The target that is inside the signed bytes.
+	SignedTargetDeviceID string
+
+	Reason                   string
+	RevokedAt                int64
+	RevokeAllOtherDevices    bool
+	RevokesTrust             bool
+	ExpectedDirectoryVersion int64
+
+	Signature             []byte
+	SignatureAlgorithm    int32
+	SignatureInputVersion string
+	TenantID              string
+	OperationID           string
+	IssuedAt              int64
+	ExpiresAt             int64
+
+	// Targets are the devices whose state this operation actually changed, in
+	// ascending device identifier order. An operation that changed nothing
+	// writes no record at all.
+	Targets []RevocationTarget
+}
+
 // Challenge is a short-lived, single-use authorization challenge.
 //
 // It binds the requesting device, its public material, the account, the scan
@@ -394,6 +438,22 @@ type Store interface {
 
 	// ListTrustRecords returns the trust history of the account.
 	ListTrustRecords(ctx context.Context, userID string) ([]*TrustRecord, error)
+
+	// AppendRevocation appends the evidence of one revocation operation.
+	//
+	// It must refuse a record that already exists for the same (user, directory
+	// version) with ErrDuplicate: the evidence log is append-only, and one
+	// directory version belongs to exactly one operation.
+	AppendRevocation(ctx context.Context, r *Revocation) error
+
+	// Revocations returns the evidence of the account recorded at a directory
+	// version strictly greater than sinceDirectoryVersion, oldest first.
+	//
+	// limit bounds the number of operations in a page, not the number of
+	// devices: every record of a returned version is included, so a caller can
+	// advance its cursor to the highest version it received. hasMore reports
+	// whether further versions exist.
+	Revocations(ctx context.Context, userID string, sinceDirectoryVersion int64, limit int) ([]*Revocation, bool, error)
 
 	// InsertChallenge stores a challenge. The challenge ID must be unique.
 	InsertChallenge(ctx context.Context, c *Challenge) error

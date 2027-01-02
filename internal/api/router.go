@@ -205,6 +205,7 @@ func newGinRouter(ctx context.Context, client discovery.SvcDiscoveryRegistry, cf
 		deviceRouterGroup.POST("/rename_device", d.RenameDevice)
 		deviceRouterGroup.POST("/list_device_login_records", d.ListDeviceLoginRecords)
 		deviceRouterGroup.POST("/get_device_policy", d.GetDevicePolicy)
+		deviceRouterGroup.POST("/list_device_revocations", d.ListDeviceRevocations)
 	}
 
 	g := NewGroupApi(group.NewGroupClient(groupConn))

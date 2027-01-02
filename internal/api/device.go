@@ -86,3 +86,7 @@ func (o *DeviceApi) ListDeviceLoginRecords(c *gin.Context) {
 func (o *DeviceApi) GetDevicePolicy(c *gin.Context) {
 	a2r.Call(c, pbdevice.DeviceServiceClient.GetDevicePolicy, o.Client)
 }
+
+func (o *DeviceApi) ListDeviceRevocations(c *gin.Context) {
+	a2r.Call(c, pbdevice.DeviceServiceClient.ListDeviceRevocations, o.Client)
+}

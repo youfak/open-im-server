@@ -70,6 +70,7 @@ func deviceRoutes() []deviceRoute {
 		{"/device/rename_device", "/openim.device.DeviceService/RenameDevice"},
 		{"/device/list_device_login_records", "/openim.device.DeviceService/ListDeviceLoginRecords"},
 		{"/device/get_device_policy", "/openim.device.DeviceService/GetDevicePolicy"},
+		{"/device/list_device_revocations", "/openim.device.DeviceService/ListDeviceRevocations"},
 	}
 }
 
@@ -91,6 +92,7 @@ func newDeviceEngine(conn *deviceConn) *gin.Engine {
 	g.POST("/rename_device", d.RenameDevice)
 	g.POST("/list_device_login_records", d.ListDeviceLoginRecords)
 	g.POST("/get_device_policy", d.GetDevicePolicy)
+	g.POST("/list_device_revocations", d.ListDeviceRevocations)
 	return r
 }
 
